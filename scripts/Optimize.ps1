@@ -1,18 +1,21 @@
 <#
-  School PC Optimization: safe, reversible tuning for Windows 11 lab PCs.
+  School PC Optimization: safe, reversible tuning for Windows 11 Home/Pro lab PCs.
   Start it with 1-OPTIMIZE.bat. Undo everything with 2-UNDO.bat.
-  Safe to run more than once.
+  Safe to run more than once: the FIRST run's original values are kept for Undo.
+  Security is never turned off: Defender, Firewall and Windows Update stay on.
 #>
 
 # ================= SETTINGS: change these to fit your school =================
 $Config = @{
-    SchoolStartHour        = 7       # Windows will NOT restart for updates between these hours
-    SchoolEndHour          = 17      # (24-hour clock, at most 18 hours apart)
-    DeferFeatureUpdateDays = 180     # delay the big yearly Windows upgrade. Security updates still install.
-    DisableOneDrive        = $true   # set $true only if your school does NOT use OneDrive
+    TimeZone               = 'SE Asia Standard Time'  # UTC+7, Cambodia (Phnom Penh). '' = don't change
+    SchoolStartHour        = 7       # no update restarts between these hours (24-hour clock,
+    SchoolEndHour          = 17      #  1 to 18 hours apart, Cambodia time)
+    DeferFeatureUpdateDays = 180     # delay the big yearly upgrade (Pro only, 0-365). Security updates still install.
+    DisableOneDrive        = $true   # $true = OneDrive cannot run. Set $false if your school uses OneDrive.
     DisableWidgets         = $true   # Widgets/News panel uses a lot of RAM
     BlockBackgroundApps    = $true   # Store apps cannot run in the background
     DisableTelemetry       = $true   # turn off the DiagTrack data-collection service
+    EnableStorageSense     = $true   # Windows cleans temp files + old Recycle Bin items weekly (never Downloads)
     CleanTempOlderThanDays = 7
 }
 # =============================================================================
@@ -20,129 +23,243 @@ $Config = @{
 . (Join-Path $PSScriptRoot 'Common.ps1')
 Assert-Admin
 Initialize-Log 'optimize'
-Read-Backup
-Write-Log "=== Optimizing $env:COMPUTERNAME ==="
 
-$os = Get-CimInstance Win32_OperatingSystem
-if ($os.Caption -match 'Home') {
-    Write-Log 'This PC runs Windows 11 HOME. Windows ignores the Update and Widgets settings on Home. Other steps still work.' WARN
+$win = Get-WindowsInfo
+Write-Log "=== Optimizing $env:COMPUTERNAME - $($win.Name) $($win.Version) (build $($win.Build), $($win.EditionID)) ==="
+if ($win.Build -lt 22000) { Write-Log 'This is not Windows 11. Most steps still work, but the kit is tested for Windows 11.' WARN }
+if ($win.IsHome)          { Write-Log 'Windows 11 HOME: the feature-update delay is skipped (Home ignores it). Everything else is applied.' WARN }
+
+$kitOk = Test-KitWritable
+if (-not $kitOk) { Write-Log "Cannot write to $KitLogDir (USB read-only or full?). Logs stay on this PC in $StateDir\logs." WARN }
+
+# ---- Settings check: stop before changing anything if a setting is wrong.
+$bad = @()
+foreach ($n in 'SchoolStartHour', 'SchoolEndHour') { if ($Config[$n] -isnot [int] -or $Config[$n] -lt 0 -or $Config[$n] -gt 23) { $bad += "$n must be 0-23" } }
+$activeSpan = ($Config.SchoolEndHour - $Config.SchoolStartHour + 24) % 24
+if ($activeSpan -lt 1 -or $activeSpan -gt 18) { $bad += 'SchoolStartHour and SchoolEndHour must be 1 to 18 hours apart' }
+if ($Config.DeferFeatureUpdateDays -lt 0 -or $Config.DeferFeatureUpdateDays -gt 365) { $bad += 'DeferFeatureUpdateDays must be 0-365' }
+if ($Config.TimeZone) { try { $null = [TimeZoneInfo]::FindSystemTimeZoneById($Config.TimeZone) } catch { $bad += "TimeZone '$($Config.TimeZone)' is not a Windows time zone ID" } }
+if ($bad) { foreach ($b in $bad) { Write-Log "SETTINGS ERROR: $b" ERROR }; Write-Log 'Nothing was changed. Fix the SETTINGS block in Optimize.ps1.' ERROR; $null = Copy-ToKit $script:LogFile; exit 2 }
+
+# ---- Backup: a damaged backup means we no longer know the original values. Stop.
+try { Read-Backup } catch {
+    Write-Log "The backup file is damaged: $BackupFile ($($_.Exception.Message))" ERROR
+    Write-Log "Nothing was changed. A copy may be on the USB stick: logs\$($env:COMPUTERNAME)_backup.json - copy it to $BackupFile, or delete the damaged file to start fresh." ERROR
+    $null = Copy-ToKit $script:LogFile
+    exit 3
 }
+if ($script:State.Registry.Count -gt 0) { Write-Log "Earlier run found (backup from $($script:State.Created)). Original values are kept." }
+
+$inventoryFile = Join-Path $StateDir "inventory_$($env:COMPUTERNAME).csv"
 
 try {
+    # ------------------------------------------------------------------ read-only checks
     Invoke-Step 'Record hardware inventory' {
         $cs   = Get-CimInstance Win32_ComputerSystem
-        $cpu  = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim()
+        $cpu  = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
         $ram  = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1)
         $drv  = $env:SystemDrive.Substring(0, 1)
         $vol  = Get-Volume -DriveLetter $drv
         $disk = $null
         try {
-            $num  = (Get-Partition -DriveLetter $drv | Select-Object -First 1).DiskNumber
+            $num  = (Get-Partition -DriveLetter $drv -ErrorAction Stop | Select-Object -First 1).DiskNumber
             $disk = Get-PhysicalDisk | Where-Object { $_.DeviceId -eq "$num" } | Select-Object -First 1
         } catch { }
-        $row = [pscustomobject][ordered]@{
-            Computer  = $env:COMPUTERNAME
-            Windows   = $os.Caption
-            Build     = $os.BuildNumber
-            CPU       = $cpu
-            RAM_GB    = $ram
-            DiskType  = if ($disk) { "$($disk.MediaType)" } else { 'Unknown' }
-            DiskModel = if ($disk) { $disk.FriendlyName } else { 'Unknown' }
-            FreeGB_C  = [math]::Round($vol.SizeRemaining / 1GB, 1)
-            Date      = (Get-Date).ToString('yyyy-MM-dd HH:mm')
+        $type = 'Unknown'
+        if ($disk) {
+            $type = "$($disk.MediaType)"
+            # Old disks often report "Unspecified": a spinning disk has a spindle speed.
+            if ($type -eq 'Unspecified' -and $disk.SpindleSpeed -gt 0 -and $disk.SpindleSpeed -lt [uint32]::MaxValue) { $type = 'HDD' }
         }
-        $csv  = Join-Path $script:LogDir 'inventory.csv'
-        $rows = @()
-        if (Test-Path $csv) { $rows = @(Import-Csv $csv | Where-Object { $_.Computer -ne $env:COMPUTERNAME }) }
-        $rows += $row
-        $rows | Sort-Object Computer | Export-Csv $csv -NoTypeInformation -Encoding UTF8
-        Write-Log "  RAM $ram GB | disk $($row.DiskType) $($row.DiskModel) | C: free $($row.FreeGB_C) GB"
-        if ($ram -lt 4)          { Write-Log '  Less than 4 GB RAM: this PC should get a RAM upgrade first.' WARN }
-        if ($row.FreeGB_C -lt 20) { Write-Log '  Less than 20 GB free on C: - updates may fail.' WARN }
+        $lastUpdate = ''
+        try {
+            $hf = Get-HotFix -ErrorAction Stop | Where-Object { $_.InstalledOn } | Sort-Object InstalledOn -Descending | Select-Object -First 1
+            if ($hf) { $lastUpdate = $hf.InstalledOn.ToString('yyyy-MM-dd') }
+        } catch { }
+        $row = [pscustomobject][ordered]@{
+            Computer       = $env:COMPUTERNAME
+            Model          = ("$($cs.Manufacturer) $($cs.Model)").Trim()
+            Windows        = $win.Name
+            Edition        = $win.EditionID
+            Version        = $win.Version
+            Build          = $win.Build
+            CPU            = "$cpu".Trim()
+            RAM_GB         = $ram
+            DiskType       = $type
+            DiskModel      = if ($disk) { $disk.FriendlyName } else { 'Unknown' }
+            DiskSizeGB     = if ($disk) { [math]::Round($disk.Size / 1GB) } else { '' }
+            FreeGB_C       = [math]::Round($vol.SizeRemaining / 1GB, 1)
+            LastUpdate     = $lastUpdate
+            TimeZoneBefore = (Get-TimeZone).Id
+            CheckedOn      = (Get-Date).ToString('yyyy-MM-dd HH:mm')
+        }
+        $row | Export-Csv -Path $inventoryFile -NoTypeInformation -Encoding UTF8
+        Write-Log "  $($row.Model) | RAM $ram GB | disk $type $($row.DiskModel) | C: free $($row.FreeGB_C) GB | last update $lastUpdate"
+        if ($ram -lt 4)           { Write-Log '  Less than 4 GB RAM: upgrade RAM on this PC first.' WARN }
+        if ($row.FreeGB_C -lt 20) { Write-Log '  Less than 20 GB free on C: - Windows updates may fail.' WARN }
     }
 
+    Invoke-Step 'Check security and update health (read-only, nothing changed)' {
+        try {
+            $mp = Get-MpComputerStatus -ErrorAction Stop
+            if ($mp.AMRunningMode -and $mp.AMRunningMode -ne 'Normal') { Write-Log "  Defender is in '$($mp.AMRunningMode)' - another antivirus is protecting this PC" }
+            elseif (-not $mp.RealTimeProtectionEnabled) { Write-Log '  Defender real-time protection is OFF - turn it on in Windows Security' WARN }
+            else { Write-Log '  Defender: on' }
+        } catch {
+            $av = @(Get-CimInstance -Namespace root\SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction SilentlyContinue | ForEach-Object { $_.displayName })
+            if ($av) { Write-Log "  Antivirus: $($av -join ', ')" } else { Write-Log '  No antivirus found!' WARN }
+        }
+        foreach ($fw in @(Get-NetFirewallProfile -ErrorAction SilentlyContinue)) {
+            if ("$($fw.Enabled)" -ne 'True') { Write-Log "  Firewall '$($fw.Name)' profile is OFF" WARN }
+        }
+        foreach ($svc in 'wuauserv', 'UsoSvc', 'BITS', 'DoSvc', 'CryptSvc', 'WaaSMedicSvc', 'WinDefend', 'mpssvc') {
+            $sk = "HKLM:\SYSTEM\CurrentControlSet\Services\$svc"
+            if ((Test-Path $sk) -and (Get-ItemProperty $sk).Start -eq 4) { Write-Log "  Service $svc is DISABLED - Windows Update/security will not work properly" WARN }
+        }
+        $wuPol = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' -ErrorAction SilentlyContinue
+        $auPol = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -ErrorAction SilentlyContinue
+        if ($auPol.NoAutoUpdate -eq 1)                               { Write-Log '  Policy NoAutoUpdate=1: automatic updates are turned OFF by an old tweak' WARN }
+        if ($wuPol.DisableWindowsUpdateAccess -eq 1)                 { Write-Log '  Policy DisableWindowsUpdateAccess=1: Windows Update is blocked' WARN }
+        if ($wuPol.DoNotConnectToWindowsUpdateInternetLocations -eq 1) { Write-Log '  Policy blocks Windows Update internet servers' WARN }
+        if ($wuPol.WUServer)                                         { Write-Log "  Updates come from a WSUS server: $($wuPol.WUServer)" }
+        foreach ($rule in 'DeliveryOptimization-TCP-In', 'DeliveryOptimization-UDP-In') {
+            $r = Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue
+            if ($r -and "$($r.Enabled)" -ne 'True') { Write-Log "  Firewall rule $rule is off - PCs cannot share updates on the LAN" WARN }
+        }
+    }
+
+    # ------------------------------------------------------------------ time
+    if ($Config.TimeZone) {
+        Invoke-Step "Time zone ($($Config.TimeZone)) and correct clock" {
+            $tz = Get-TimeZone
+            if (-not $script:State.TimeZone) { $script:State.TimeZone = $tz.Id; Save-Backup }
+            if ($tz.Id -ne $Config.TimeZone) {
+                Set-TimeZone -Id $Config.TimeZone -ErrorAction Stop
+                Write-Log "  changed from '$($tz.Id)' to '$($Config.TimeZone)'" WARN
+            } else { Write-Log '  already correct' }
+            # "Set time zone automatically" could change it again by location: keep it off.
+            Set-ServiceStart 'tzautoupdate' 'Disabled'
+            # "Set time automatically" must be on, or the clock drifts (dead CMOS battery).
+            $tp = 'SYSTEM\CurrentControlSet\Services\W32Time\Parameters'
+            $reload = $false
+            if ((Get-ItemProperty "HKLM:\$tp" -ErrorAction SilentlyContinue).Type -eq 'NoSync') {
+                Set-Policy $tp 'Type' 'NTP' 'String'; $reload = $true
+                Write-Log '  "Set time automatically" was off - turned on'
+            }
+            if ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time').Start -eq 4) { Set-ServiceStart 'W32Time' 'Manual' }
+            Start-Service W32Time -ErrorAction SilentlyContinue
+            if ($reload) { $null = w32tm /config /update 2>&1 }
+            $synced = $false
+            for ($i = 0; $i -lt 2 -and -not $synced; $i++) {
+                $null = w32tm /resync /rediscover 2>&1
+                $synced = ($LASTEXITCODE -eq 0)
+                if (-not $synced) { Start-Sleep -Seconds 3 }
+            }
+            if ($synced) { Write-Log "  clock synced: $(Get-Date -Format 'yyyy-MM-dd HH:mm')" }
+            else { Write-Log "  could not sync the clock (no internet?). PC time is $(Get-Date -Format 'yyyy-MM-dd HH:mm') - check it." WARN }
+        }
+    }
+
+    # ------------------------------------------------------------------ updates
     Invoke-Step 'Windows Update: no restarts during school hours' {
-        $wu    = 'SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
-        $hours = ($Config.SchoolEndHour - $Config.SchoolStartHour + 24) % 24
-        if ($hours -eq 0 -or $hours -gt 18) { throw 'SchoolStartHour/SchoolEndHour must be 1 to 18 hours apart.' }
+        $s = $Config.SchoolStartHour; $e = $Config.SchoolEndHour
+        # Policy: honored by Pro/Education.
+        $wu = 'SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
         Set-Policy $wu 'SetActiveHours'   1
-        Set-Policy $wu 'ActiveHoursStart' $Config.SchoolStartHour
-        Set-Policy $wu 'ActiveHoursEnd'   $Config.SchoolEndHour
-        Set-Policy $wu 'DeferFeatureUpdates' 1
-        Set-Policy $wu 'DeferFeatureUpdatesPeriodInDays' $Config.DeferFeatureUpdateDays
-        Write-Log "  no update restarts $($Config.SchoolStartHour):00-$($Config.SchoolEndHour):00; big upgrades delayed $($Config.DeferFeatureUpdateDays) days"
+        Set-Policy $wu 'ActiveHoursStart' $s
+        Set-Policy $wu 'ActiveHoursEnd'   $e
+        if (-not $win.IsHome) {
+            Set-Policy $wu 'DeferFeatureUpdates' 1
+            Set-Policy $wu 'DeferFeatureUpdatesPeriodInDays' $Config.DeferFeatureUpdateDays
+            Write-Log "  big yearly upgrade delayed $($Config.DeferFeatureUpdateDays) days (security updates are NOT delayed)"
+        }
+        # Normal "Active hours" setting: works on every edition, including Home.
+        $ux = 'SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'
+        Set-Policy $ux 'ActiveHoursStart'      $s
+        Set-Policy $ux 'ActiveHoursEnd'        $e
+        Set-Policy $ux 'SmartActiveHoursState' 0     # don't let Windows "adjust automatically"
+        Write-Log "  no update restarts ${s}:00-${e}:00"
     }
 
-    Invoke-Step 'Delivery Optimization: share updates between lab PCs only (LAN)' {
+    Invoke-Step 'Delivery Optimization: lab PCs share updates on the LAN' {
         Set-Policy 'SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization' 'DODownloadMode' 1
+        Restart-Service DoSvc -Force -ErrorAction SilentlyContinue   # read the new setting now
     }
 
+    # ------------------------------------------------------------------ performance
     Invoke-Step 'Power plan: High Performance' {
         $guidRx = '[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}'
         $cur = [regex]::Match((powercfg /getactivescheme | Out-String), $guidRx).Value
-        if (-not $script:State.PowerScheme -and $cur) { $script:State.PowerScheme = $cur }
-        $hp = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
-        $null = powercfg /setactive $hp 2>$null
-        if ($LASTEXITCODE -ne 0) {   # plan is hidden on some PCs: create it
-            $new = [regex]::Match((powercfg -duplicatescheme $hp | Out-String), $guidRx).Value
-            if (-not $new) { throw 'High Performance plan not available on this PC.' }
-            $null = powercfg /setactive $new
+        if (-not $script:State.PowerScheme -and $cur) { $script:State.PowerScheme = $cur; Save-Backup }
+        $hp   = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
+        $list = powercfg /list | Out-String
+        $target = $hp
+        if ($list -notmatch $hp) {
+            # Hidden on some PCs. Re-use the copy from an earlier run instead of making another one.
+            if ($script:State.CreatedPowerScheme -and $list -match $script:State.CreatedPowerScheme) {
+                $target = $script:State.CreatedPowerScheme
+            } else {
+                $target = [regex]::Match((powercfg -duplicatescheme $hp 2>&1 | Out-String), $guidRx).Value
+                if (-not $target) { throw 'High Performance plan is not available on this PC.' }
+                $script:State.CreatedPowerScheme = $target; Save-Backup
+            }
         }
+        $null = powercfg /setactive $target 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "powercfg /setactive failed (code $LASTEXITCODE)" }
     }
 
-    Invoke-Step 'Turn off Game Bar / game recording' {
+    Invoke-Step 'Turn off background extras (Game Bar, Edge background, Widgets, ...)' {
         Set-Policy 'SOFTWARE\Policies\Microsoft\Windows\GameDVR' 'AllowGameDVR' 0
-    }
-
-    Invoke-Step 'Edge: stop running in the background when closed' {
         Set-Policy 'SOFTWARE\Policies\Microsoft\Edge' 'StartupBoostEnabled'  0
         Set-Policy 'SOFTWARE\Policies\Microsoft\Edge' 'BackgroundModeEnabled' 0
+        if ($Config.DisableWidgets)      { Set-Policy 'SOFTWARE\Policies\Microsoft\Dsh' 'AllowNewsAndInterests' 0 }
+        if ($Config.BlockBackgroundApps) { Set-Policy 'SOFTWARE\Policies\Microsoft\Windows\AppPrivacy' 'LetAppsRunInBackground' 2 }
+        if ($Config.DisableOneDrive)     { Set-Policy 'SOFTWARE\Policies\Microsoft\Windows\OneDrive' 'DisableFileSyncNGSC' 1 }
     }
 
-    if ($Config.DisableWidgets) {
-        Invoke-Step 'Turn off Widgets / News panel' {
-            Set-Policy 'SOFTWARE\Policies\Microsoft\Dsh' 'AllowNewsAndInterests' 0
-        }
-    }
-
-    if ($Config.BlockBackgroundApps) {
-        Invoke-Step 'Stop Store apps running in the background' {
-            Set-Policy 'SOFTWARE\Policies\Microsoft\Windows\AppPrivacy' 'LetAppsRunInBackground' 2
-        }
-    }
-
-    if ($Config.DisableOneDrive) {
-        Invoke-Step 'Turn off OneDrive' {
-            Set-Policy 'SOFTWARE\Policies\Microsoft\Windows\OneDrive' 'DisableFileSyncNGSC' 1
+    if ($Config.EnableStorageSense) {
+        Invoke-Step 'Storage Sense: weekly automatic cleanup' {
+            $ss = 'SOFTWARE\Policies\Microsoft\Windows\StorageSense'
+            Set-Policy $ss 'AllowStorageSenseGlobal' 1
+            Set-Policy $ss 'ConfigStorageSenseGlobalCadence' 7
+            Set-Policy $ss 'AllowStorageSenseTemporaryFilesCleanup' 1
+            Set-Policy $ss 'ConfigStorageSenseRecycleBinCleanupThreshold' 30
+            Set-Policy $ss 'ConfigStorageSenseDownloadsCleanupThreshold' 0   # never touch Downloads
         }
     }
 
     Invoke-Step 'Services: only 2 safe changes' {
         if ($Config.DisableTelemetry) {
-            Set-ServiceStart 'DiagTrack' 4          # telemetry -> Disabled
+            Set-ServiceStart 'DiagTrack' 'Disabled'
             Stop-Service DiagTrack -Force -ErrorAction SilentlyContinue
         }
-        Set-ServiceStart 'MapsBroker' 3             # offline maps -> Manual (starts only if needed)
+        Set-ServiceStart 'MapsBroker' 'Manual'     # offline maps: starts only when needed
     }
 
-    Invoke-Step 'Visual effects: best performance (all profiles + new accounts)' {
-        $hives = Mount-UserHives
+    Invoke-Step 'Visual effects + no auto-installed "suggested" apps (all profiles + new accounts)' {
+        $hives = @(Mount-UserHives)
         try {
             foreach ($h in $hives) {
-                $s = "USER:$($h.Id)"
-                $u = @{ Scope = $s; Root = $h.Root }
-                Set-RegValue @u -Key 'Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' -Name 'VisualFXSetting' -Value 3
+                if ($h.Failed) { continue }
+                $u = @{ Scope = "USER:$($h.Id)"; Root = $h.Root }
+                $fx = 'Software\Microsoft\Windows\CurrentVersion\Explorer'
+                Set-RegValue @u -Key "$fx\VisualEffects" -Name 'VisualFXSetting' -Value 3
                 Set-RegValue @u -Key 'Control Panel\Desktop' -Name 'UserPreferencesMask' -Type 'Binary' `
                              -Value ([byte[]](0x90, 0x12, 0x03, 0x80, 0x10, 0x00, 0x00, 0x00))
                 Set-RegValue @u -Key 'Control Panel\Desktop\WindowMetrics' -Name 'MinAnimate' -Value '0' -Type 'String'
-                Set-RegValue @u -Key 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' -Name 'TaskbarAnimations' -Value 0
+                Set-RegValue @u -Key "$fx\Advanced" -Name 'TaskbarAnimations' -Value 0
                 Set-RegValue @u -Key 'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name 'EnableTransparency' -Value 0
+                $cdm = 'Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
+                Set-RegValue @u -Key $cdm -Name 'SilentInstalledAppsEnabled'   -Value 0
+                Set-RegValue @u -Key $cdm -Name 'SystemPaneSuggestionsEnabled' -Value 0
+                Set-RegValue @u -Key $cdm -Name 'SoftLandingEnabled'           -Value 0
                 Write-Log "  applied to profile: $($h.Label)"
             }
         } finally { Dismount-UserHives $hives }
+        if (@($hives | Where-Object { $_.Failed }).Count) { throw 'some profiles could not be opened (see above)' }
     }
 
-    Invoke-Step 'Keep weekly disk optimization (defrag) turned on' {
+    Invoke-Step 'Keep weekly disk optimization (defrag) on' {
         $t = Get-ScheduledTask -TaskPath '\Microsoft\Windows\Defrag\' -TaskName 'ScheduledDefrag' -ErrorAction Stop
         if ($t.State -eq 'Disabled') { $null = Enable-ScheduledTask -InputObject $t; Write-Log '  was off - turned on' }
         else { Write-Log '  already on' }
@@ -151,30 +268,55 @@ try {
     Invoke-Step "Delete temp files older than $($Config.CleanTempOlderThanDays) days" {
         $cutoff  = (Get-Date).AddDays(-$Config.CleanTempOlderThanDays)
         $folders = @("$env:SystemRoot\Temp") + @(Get-UserProfiles | ForEach-Object { Join-Path $_.Path 'AppData\Local\Temp' })
-        $freed = 0
-        foreach ($f in $folders) {
-            if (-not (Test-Path $f)) { continue }
-            Get-ChildItem -Path $f -Recurse -Force -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.LastWriteTime -lt $cutoff } |
-                ForEach-Object {
-                    $len = $_.Length
-                    try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop; $freed += $len } catch { }
-                }
-        }
+        $freed = [long]0
+        foreach ($f in $folders) { $freed += Remove-OldFiles -Root $f -Cutoff $cutoff }
         Write-Log ('  freed {0:N0} MB' -f ($freed / 1MB))
     }
 
-    Invoke-Step 'List startup programs (review these yourself)' {
+    Invoke-Step 'List startup programs (review them yourself)' {
         Get-CimInstance Win32_StartupCommand | Sort-Object Name | ForEach-Object {
             Write-Log ('  {0}  [{1}]  {2}' -f $_.Name, $_.User, $_.Command)
         }
-        Write-Log '  To turn one off: Task Manager > Startup apps. Nothing was changed here.'
+        Write-Log '  Nothing changed here. To turn one off: Task Manager > Startup apps.'
+    }
+
+    # ------------------------------------------------------------------ verify
+    Invoke-Step 'Verify the result' {
+        if ($Config.TimeZone) {
+            $now = (Get-TimeZone).Id
+            if ($now -eq $Config.TimeZone) { Write-Log "  time zone: $now" } else { Write-Log "  time zone is $now, expected $($Config.TimeZone)" WARN }
+        }
+        try {
+            $do = Get-DOConfig -ErrorAction Stop
+            Write-Log "  Delivery Optimization mode: $($do.DownloadMode) (set by $($do.DownloadModeProvider))"
+            if ("$($do.DownloadMode)" -ne 'Lan') { Write-Log '  Delivery Optimization is not in LAN mode yet - check again after restart' WARN }
+        } catch { Write-Log '  could not read Delivery Optimization status (normal on some builds)' }
+        $ah = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings' -ErrorAction SilentlyContinue
+        Write-Log "  active hours: $($ah.ActiveHoursStart):00-$($ah.ActiveHoursEnd):00"
+        $mp = Get-MpComputerStatus -ErrorAction SilentlyContinue
+        if ($mp -and $mp.AMRunningMode -eq 'Normal' -and -not $mp.RealTimeProtectionEnabled) { Write-Log '  Defender real-time protection is OFF' WARN }
     }
 }
 finally {
-    Save-Backup
+    try { Save-Backup } catch { Write-Log "Could not save backup: $($_.Exception.Message)" ERROR; $script:Failures++ }
 }
 
-if ($script:Failures -eq 0) { Write-Log "=== Finished with no errors. RESTART this PC to apply everything. ===" OK }
-else { Write-Log "=== Finished with $($script:Failures) error(s) - see log above. Restart this PC. ===" WARN }
-Write-Log "Log: $script:LogFile"
+# ---- Copy results to the USB stick / shared folder
+if ($kitOk) {
+    $copiedBackup    = Copy-ToKit $BackupFile "$($env:COMPUTERNAME)_backup.json"
+    $copiedInventory = Copy-ToKit $inventoryFile
+    $copied = $copiedBackup -and $copiedInventory
+    # Rebuild the combined inventory from every PC's own file (safe when several PCs run at once).
+    try {
+        $all = @(Get-ChildItem -Path $KitLogDir -Filter 'inventory_*.csv' -ErrorAction Stop | ForEach-Object { Import-Csv $_.FullName })
+        if ($all.Count) { $all | Sort-Object Computer | Export-Csv (Join-Path $KitLogDir 'inventory.csv') -NoTypeInformation -Encoding UTF8 -ErrorAction Stop }
+    } catch { Write-Log 'Could not update logs\inventory.csv (is it open in Excel?). It is rebuilt on the next run.' WARN }
+    if (-not $copied) { Write-Log "Could not copy results to $KitLogDir. They are on this PC in $StateDir." WARN }
+}
+
+if ($script:Failures -eq 0) { Write-Log "=== Finished: no errors, $($script:Warnings) warning(s). RESTART this PC to apply everything. ===" OK }
+else { Write-Log "=== Finished with $($script:Failures) error(s) and $($script:Warnings) warning(s) - read the red lines. RESTART this PC. ===" ERROR }
+Write-Log "Log on this PC: $script:LogFile"
+if ($kitOk -and -not (Copy-ToKit $script:LogFile)) { Write-Host "Could not copy the log to $KitLogDir" -ForegroundColor Yellow }
+if ($script:Failures -gt 0) { exit 1 }
+exit 0
