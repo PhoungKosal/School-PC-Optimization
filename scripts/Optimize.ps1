@@ -17,7 +17,30 @@ $Config = @{
     DisableTelemetry       = $true   # turn off the DiagTrack data-collection service
     EnableStorageSense     = $true   # Windows cleans temp files + old Recycle Bin items weekly (never Downloads)
     CleanTempOlderThanDays = 7
+
+    # ---- Website blocking in Edge + Chrome (lists below)
+    BlockWebsites          = $true   # block $BlockedSites, no InPrivate/Incognito, SafeSearch forced
+    FamilyDns              = 'https://family.cloudflare-dns.com/dns-query'  # blocks 18+ and malware sites. '' = off
+    BlockExtensions        = $true   # students cannot add browser extensions (stops VPN/proxy extensions)
 }
+
+# Blocked in Edge and Chrome. "youtube.com" also blocks www.youtube.com, m.youtube.com, ...
+# A path blocks only that part of a site, e.g. 'mozilla.org/firefox'.
+$BlockedSites = @(
+    # Video / social
+    'youtube.com', 'youtu.be', 'youtube-nocookie.com', 'youtubekids.com'
+    'tiktok.com', 'tiktokv.com', 'tiktokcdn.com'
+    # Roblox + browser games
+    'roblox.com', 'rbxcdn.com', 'now.gg'
+    'poki.com', 'crazygames.com', 'friv.com', 'y8.com', 'miniclip.com', 'kizi.com'
+    'coolmathgames.com', '1v1.lol', 'krunker.io', 'slither.io', 'agar.io'
+    # Ways around the block: other browsers, proxies, VPNs, page-translate proxy
+    'mozilla.org/firefox', 'opera.com', 'brave.com', 'vivaldi.com', 'torproject.org'
+    'croxyproxy.com', 'proxysite.com', 'hide.me', 'windscribe.com', 'protonvpn.com'
+    'urban-vpn.com', 'hotspotshield.com', 'touchvpn.net', 'translate.goog'
+)
+$AllowedSites = @()                 # exceptions to the block list (rarely needed)
+$NoBlockingOn = @('TEACHER-PC')     # PC names where websites are NOT blocked (the teacher's PC)
 # =============================================================================
 
 . (Join-Path $PSScriptRoot 'Common.ps1')
@@ -39,6 +62,9 @@ $activeSpan = ($Config.SchoolEndHour - $Config.SchoolStartHour + 24) % 24
 if ($activeSpan -lt 1 -or $activeSpan -gt 18) { $bad += 'SchoolStartHour and SchoolEndHour must be 1 to 18 hours apart' }
 if ($Config.DeferFeatureUpdateDays -lt 0 -or $Config.DeferFeatureUpdateDays -gt 365) { $bad += 'DeferFeatureUpdateDays must be 0-365' }
 if ($Config.TimeZone) { try { $null = [TimeZoneInfo]::FindSystemTimeZoneById($Config.TimeZone) } catch { $bad += "TimeZone '$($Config.TimeZone)' is not a Windows time zone ID" } }
+if ($Config.FamilyDns -and $Config.FamilyDns -notmatch '^https://[^/\s]+/\S*$') { $bad += 'FamilyDns must look like https://server/dns-query (or be empty)' }
+foreach ($site in @($BlockedSites) + @($AllowedSites)) { if ("$site" -match '\s|^https?://') { $bad += "Site '$site': write it without spaces or http://, like 'youtube.com'" } }
+$blockHere = $Config.BlockWebsites -and (@($NoBlockingOn) -notcontains $env:COMPUTERNAME)
 if ($bad) { foreach ($b in $bad) { Write-Log "SETTINGS ERROR: $b" ERROR }; Write-Log 'Nothing was changed. Fix the SETTINGS block in Optimize.ps1.' ERROR; $null = Copy-ToKit $script:LogFile; exit 2 }
 
 # ---- Backup: a damaged backup means we no longer know the original values. Stop.
@@ -228,6 +254,54 @@ try {
         }
     }
 
+    if ($Config.BlockWebsites -and -not $blockHere) { Write-Log "--- Website blocking skipped: $env:COMPUTERNAME is listed in NoBlockingOn" }
+    if ($blockHere) {
+        Invoke-Step 'Website blocking in Edge + Chrome' {
+            $sites = @($BlockedSites | ForEach-Object { "$_".Trim().ToLower() } | Where-Object { $_ } | Select-Object -Unique)
+            $browsers = @(
+                @{ Key = 'SOFTWARE\Policies\Microsoft\Edge'; Private = 'InPrivateModeAvailability' }
+                @{ Key = 'SOFTWARE\Policies\Google\Chrome';  Private = 'IncognitoModeAvailability' }
+            )
+            foreach ($b in $browsers) {
+                $k = $b.Key
+                Set-PolicyList "$k\URLBlocklist" $sites
+                Set-PolicyList "$k\URLAllowlist" $AllowedSites
+                Set-Policy $k $b.Private 1                    # 1 = private/incognito windows not available
+                Set-Policy $k 'ForceGoogleSafeSearch' 1
+                if ($Config.FamilyDns) {                      # family DNS inside the browser = 18+ sites blocked
+                    Set-Policy $k 'DnsOverHttpsMode' 'secure' 'String'
+                    Set-Policy $k 'DnsOverHttpsTemplates' $Config.FamilyDns 'String'
+                }
+                if ($Config.BlockExtensions) { Set-PolicyList "$k\ExtensionInstallBlocklist" @('*') }
+            }
+            Set-Policy 'SOFTWARE\Policies\Microsoft\Edge' 'ForceBingSafeSearch' 2   # 2 = strict
+            Set-Policy 'SOFTWARE\Policies\Microsoft\Edge' 'AllowSurfGame' 0         # built-in Edge game
+            Set-Policy 'SOFTWARE\Policies\Google\Chrome'  'AllowDinosaurEasterEgg' 0 # built-in Chrome game
+            $adult = if ($Config.FamilyDns) { '18+ sites blocked by family DNS' } else { '18+ filter OFF' }
+            Write-Log "  $($sites.Count) sites blocked; $adult; InPrivate/Incognito off; SafeSearch forced"
+            Write-Log '  Takes effect when the browser is reopened. Check on the PC: edge://policy and chrome://policy'
+        }
+
+        Invoke-Step 'Look for other browsers and game apps (read-only)' {
+            $found = @()
+            $machine = @("$env:ProgramFiles\Mozilla Firefox\firefox.exe", "${env:ProgramFiles(x86)}\Mozilla Firefox\firefox.exe",
+                         "$env:ProgramFiles\BraveSoftware\Brave-Browser\Application\brave.exe", "$env:ProgramFiles\Opera\opera.exe")
+            $perUser = @('AppData\Local\Mozilla Firefox\firefox.exe', 'AppData\Local\Programs\Opera\opera.exe',
+                         'AppData\Local\Programs\Opera GX\opera.exe', 'AppData\Local\BraveSoftware\Brave-Browser\Application\brave.exe',
+                         'AppData\Local\Vivaldi\Application\vivaldi.exe', 'AppData\Local\Roblox\Versions')
+            foreach ($p in $machine) { if (Test-Path -LiteralPath $p) { $found += $p } }
+            foreach ($prof in Get-UserProfiles) {
+                foreach ($rel in $perUser) { $p = Join-Path $prof.Path $rel; if (Test-Path -LiteralPath $p) { $found += $p } }
+            }
+            try {
+                $found += @(Get-AppxPackage -AllUsers -ErrorAction Stop | Where-Object { $_.Name -match 'Roblox|TikTok' } |
+                            ForEach-Object { "Store app $($_.Name)" } | Select-Object -Unique)
+            } catch { }
+            foreach ($f in $found) { Write-Log "  found: $f - NOT controlled by the Edge/Chrome blocking. Uninstall it." WARN }
+            if (-not $found) { Write-Log '  none found' }
+        }
+    }
+
     Invoke-Step 'Services: only 2 safe changes' {
         if ($Config.DisableTelemetry) {
             Set-ServiceStart 'DiagTrack' 'Disabled'
@@ -295,6 +369,14 @@ try {
         Write-Log "  active hours: $($ah.ActiveHoursStart):00-$($ah.ActiveHoursEnd):00"
         $mp = Get-MpComputerStatus -ErrorAction SilentlyContinue
         if ($mp -and $mp.AMRunningMode -eq 'Normal' -and -not $mp.RealTimeProtectionEnabled) { Write-Log '  Defender real-time protection is OFF' WARN }
+        if ($blockHere -and $Config.FamilyDns) {
+            # Browsers in "secure" DNS mode open NO websites if this server cannot be reached.
+            $dohHost = ([uri]$Config.FamilyDns).Host
+            $tcp = New-Object Net.Sockets.TcpClient
+            try { $reach = $tcp.ConnectAsync($dohHost, 443).Wait(4000) -and $tcp.Connected } catch { $reach = $false } finally { $tcp.Close() }
+            if ($reach) { Write-Log "  family DNS server reachable: $dohHost" }
+            else { Write-Log "  CANNOT reach $dohHost - Edge/Chrome will not open websites! Check the internet. If your network blocks it: set FamilyDns = '' then run UNDO and OPTIMIZE again." WARN }
+        }
     }
 }
 finally {

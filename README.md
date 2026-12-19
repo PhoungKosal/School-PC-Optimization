@@ -28,6 +28,7 @@ saves a backup before each change, and you can undo everything with one click.
 | Cleanup | Storage Sense cleans temp files and Recycle Bin items older than 30 days, every week. **Never touches Downloads** | ✔* | ✔ |
 | Services | Only 2: telemetry (DiagTrack) disabled, Maps (MapsBroker) set to Manual | ✔ | ✔ |
 | Look | Best-performance visual effects for all users + new accounts. Windows no longer installs "suggested" apps for new accounts | ✔ | ✔ |
+| Websites | Edge + Chrome: YouTube, TikTok, Roblox, game sites, proxies/VPNs blocked; **18+ sites blocked**; no InPrivate/Incognito; SafeSearch forced; no extensions. See below | ✔ | ✔ |
 | Disk | Makes sure weekly defrag is on (important for HDDs) | ✔ | ✔ |
 | Temp files | Deletes temp files older than 7 days | ✔ | ✔ |
 
@@ -40,11 +41,40 @@ Windows Search, SysMain, startup apps. Startup apps are only *listed* in the log
 updates, and the firewall rules that let PCs share updates on the LAN. Problems show as yellow `WARN` lines.
 It reports them but does not change them.
 
+## Website blocking (Edge and Chrome)
+
+| What | How |
+|---|---|
+| YouTube, TikTok, Roblox, game sites | Edge/Chrome block list (`$BlockedSites` in `Optimize.ps1`). `youtube.com` also blocks `www.`, `m.`, and so on |
+| 18+ (adult) sites, malware | The browsers use the free **Cloudflare Family** DNS filter (`FamilyDns` setting) |
+| Adult search results | Google and Bing SafeSearch are forced on |
+| Hiding history | InPrivate / Incognito windows are turned off |
+| VPN/proxy tricks | Extensions can't be installed, and common proxy/VPN sites and other browser downloads are blocked |
+| Built-in browser games | Edge "Surf" game and Chrome dinosaur game off |
+
+**To change the list:** edit `$BlockedSites` in `scripts\Optimize.ps1` (one site in quotes, comma between),
+then run `1-OPTIMIZE.bat` again on each PC. A shorter list removes the old extra entries automatically.
+
+**Teacher PC:** put its name in `$NoBlockingOn` (default `'TEACHER-PC'`), so YouTube still works there for lessons.
+To see a PC's name: Settings > System > About.
+
+**Check after the first run:** open `edge://policy` and `chrome://policy`. The settings should be listed. Then try youtube.com,
+which should show "blocked by your organization".
+
+**Limits (important):**
+- Only **Edge and Chrome** are controlled. The log shows a yellow warning if it finds Firefox, Brave, Opera, Vivaldi or
+  Roblox on a PC. **Uninstall them.** With standard student accounts, students can't install most programs again.
+- The **Roblox/TikTok apps** (not the websites) are not blocked by the browser settings. The log warns if they are installed.
+  To block apps and **phones on the school Wi-Fi**, use a filter on the router as well (AdGuard Home, Pi-hole or NextDNS).
+- If the Cloudflare Family server can't be reached, **Edge and Chrome open no websites**. The log checks this and
+  shows a warning. If your network blocks it, set `FamilyDns = ''`, run UNDO, then OPTIMIZE again.
+
 ## Before you start (one time)
 
 1. Open `scripts\Optimize.ps1` in Notepad and check the **SETTINGS** block:
    - `SchoolStartHour` / `SchoolEndHour`: lesson times, in Cambodia time
    - `DisableOneDrive`: `$true` = OneDrive cannot run. Use `$false` if your school uses OneDrive
+   - `$BlockedSites` and `$NoBlockingOn`: see *Website blocking* above
    - The script checks these values and stops **before changing anything** if one is wrong.
 2. Copy the whole folder to a USB stick. If you downloaded it as a ZIP: right-click the ZIP >
    Properties > **Unblock** *before* you extract it.
@@ -108,5 +138,9 @@ damaged-backup detection and the safe temp cleanup (it never follows junctions).
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-Kit.ps1
 ```
 
+It also tests browser block lists (writing, shortening on re-run, undo) and checks the real `$BlockedSites` list.
+All browser policy names were checked against the installed Edge 159 and Chrome 159 program files.
+
 **Not yet tested on a real lab PC:** the full optimize/undo run as administrator (services, power plan,
-time zone, other user profiles), Windows 11 Home, and the UAC prompt of the `.bat` files. The 2-PC test above covers these.
+time zone, other user profiles, browser blocking actually showing in `edge://policy` / `chrome://policy`),
+Windows 11 Home, and the UAC prompt of the `.bat` files. The 2-PC test above covers these.

@@ -102,6 +102,36 @@ try {
     Check 'created key with foreign value is kept' ((Test-Path "$regPath\Keep") -and -not (Test-Path "$regPath\Keep\Deep"))
     Check 'pre-existing key is kept' (Test-Path $regPath)
 
+    # ------------------------------------------------------------ 2b. browser policy lists (URLBlocklist style)
+    Remove-Item $BackupFile -Force
+    $listKey = "$regKey\URLBlocklist"; $listPath = "HKCU:\$listKey"
+    New-Item $listPath -Force | Out-Null
+    foreach ($p in @(@('1', 'old1'), @('2', 'old2'), @('3', 'old3'), @('Other', 'keep'))) {
+        New-ItemProperty -Path $listPath -Name $p[0] -Value $p[1] -PropertyType String | Out-Null
+    }
+    $script:State = New-State
+    Set-RegList -Scope 'HKCU' -Root 'HKCU:' -Key $listKey -Items @('a.com', 'b.com')
+    Check 'list written'                  ((Get-Raw $listPath '1').Value -eq 'a.com' -and (Get-Raw $listPath '2').Value -eq 'b.com')
+    Check 'old extra list entry removed'  ($null -eq (Get-Raw $listPath '3'))
+    Check 'non-numbered value untouched'  ((Get-Raw $listPath 'Other').Value -eq 'keep')
+    $script:State = $null; Read-Backup                        # second run, shorter list
+    Set-RegList -Scope 'HKCU' -Root 'HKCU:' -Key $listKey -Items @('x.com')
+    Check 'shorter list on re-run'        ((Get-Raw $listPath '1').Value -eq 'x.com' -and $null -eq (Get-Raw $listPath '2'))
+    Set-RegList -Scope 'HKCU' -Root 'HKCU:' -Key "$regKey\NewList" -Items @('y.com')
+    $script:State = $null; Read-Backup; $script:Failures = 0
+    Restore-Registry $null
+    Check 'list restore: no failures'     ($script:Failures -eq 0)
+    Check 'original list put back'        ((Get-Raw $listPath '1').Value -eq 'old1' -and (Get-Raw $listPath '2').Value -eq 'old2' -and (Get-Raw $listPath '3').Value -eq 'old3')
+    Check 'new list key removed on undo'  (-not (Test-Path "HKCU:\$regKey\NewList"))
+
+    # ------------------------------------------------------------ 2c. the real block list in Optimize.ps1
+    $opt = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'scripts\Optimize.ps1'), [ref]$null, [ref]$null)
+    $assign = $opt.Find({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$BlockedSites' }, $true)
+    $sites = @(& ([scriptblock]::Create($assign.Right.Extent.Text)))
+    Check "block list is a flat list of $($sites.Count) sites" ($sites.Count -gt 20 -and -not ($sites | Where-Object { $_ -isnot [string] }))
+    Check 'block list has YouTube, TikTok, Roblox' (($sites -contains 'youtube.com') -and ($sites -contains 'tiktok.com') -and ($sites -contains 'roblox.com'))
+    Check 'block list has no duplicates or http://' ((@($sites | Select-Object -Unique).Count -eq $sites.Count) -and -not ($sites | Where-Object { $_ -match '\s|^https?://' }))
+
     # ------------------------------------------------------------ 3. damaged backup must stop the run
     Set-Content -Path $BackupFile -Value '{ this is not json'
     $threw = $false; try { Read-Backup } catch { $threw = $true }

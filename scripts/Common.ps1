@@ -178,6 +178,31 @@ function Set-Policy([string]$Key, [string]$Name, $Value, [string]$Type = 'DWord'
     Set-RegValue -Scope 'HKLM' -Root 'HKLM:' -Key $Key -Name $Name -Value $Value -Type $Type
 }
 
+# Writes a browser policy list: values named 1, 2, 3, ... (e.g. URLBlocklist).
+# Numbered entries beyond the new list (from an older, longer list) are removed, with backup.
+function Set-RegList([string]$Scope, [string]$Root, [string]$Key, [string[]]$Items) {
+    $Items = @($Items | Where-Object { $_ })
+    for ($i = 0; $i -lt $Items.Count; $i++) {
+        Set-RegValue -Scope $Scope -Root $Root -Key $Key -Name "$($i + 1)" -Value $Items[$i] -Type 'String'
+    }
+    $path = "$Root\$Key"
+    if (-not (Test-Path $path)) { return }
+    $k = Get-Item -Path $path
+    $names = $k.GetValueNames()
+    $k.Close()
+    foreach ($n in $names) {
+        $num = 0
+        if ([int]::TryParse($n, [ref]$num) -and $num -gt $Items.Count) {
+            Backup-RegValue $Scope $Root $Key $n
+            Remove-ItemProperty -Path $path -Name $n -ErrorAction Stop
+        }
+    }
+}
+
+function Set-PolicyList([string]$Key, [string[]]$Items) {
+    Set-RegList -Scope 'HKLM' -Root 'HKLM:' -Key $Key -Items $Items
+}
+
 # Changes a service start type now (through the Service Control Manager) and keeps the
 # original registry values so Undo can put them back (that part applies after restart).
 function Set-ServiceStart([string]$Service, [ValidateSet('Manual', 'Disabled')][string]$StartupType) {
