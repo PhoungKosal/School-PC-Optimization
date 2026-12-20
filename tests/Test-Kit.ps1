@@ -166,6 +166,36 @@ try {
     Check 'freed bytes counted'         ($freed -ge 3000) "freed=$freed"
     Check 'missing folder is fine'      ((Remove-OldFiles -Root "$work\nope" -Cutoff (Get-Date)) -eq 0)
 
+    # ------------------------------------------------------------ 5b. lessons from the first lab test
+    Check 'PC id: Dell service tag'      ((Select-PcId 'abc1234' '' '') -eq 'ABC1234')
+    Check 'PC id: junk serial -> UUID'   ((Select-PcId 'To be filled by O.E.M.' '4C4C4544-0035-4A10-8052-B4C04F4D3532' '') -eq 'U4C4C454400354A108052B4C04F4D3532')
+    Check 'PC id: junk UUID -> MAC'      ((Select-PcId 'Default string' '03000200-0400-0500-0006-000700080009' 'A4:BB:6D:01:02:03') -eq 'MA4BB6D010203')
+    Check 'PC id: all junk -> empty'     ((Select-PcId '00000000' 'FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF' '') -eq '')
+    Check 'support end 23H2 Pro'         ((Get-SupportEnd 22631 'Professional') -eq [datetime]'2025-11-11')
+    Check 'support end unknown: Education / new build' ($null -eq (Get-SupportEnd 22631 'Education') -and $null -eq (Get-SupportEnd 99999 'Core'))
+    Check 'Firefox pattern: site'        ((ConvertTo-FirefoxPattern 'youtube.com') -eq '*://*.youtube.com/*')
+    Check 'Firefox pattern: path'        ((ConvertTo-FirefoxPattern 'mozilla.org/firefox') -eq '*://*.mozilla.org/firefox*')
+    $rows = @([pscustomobject]@{ Computer = 'PC'; PcId = 'A1'; MachineSid = 'S1' }, [pscustomobject]@{ Computer = 'PC'; PcId = 'B2'; MachineSid = 'S2' })
+    Check 'clone warning: same name only'  (@(Get-CloneWarnings $rows 'A1' 'PC' 'S1').Count -eq 1)
+    Check 'clone warning: none for unique' (@(Get-CloneWarnings $rows 'A1' 'PC-01' 'S1').Count -eq 0)
+    Check 'firewall state read (3 profiles)' (@(Get-FirewallState).Count -eq 3)
+    Check 'defrag task read without WMI'   ((Get-DefragTask).Enabled -is [bool])
+    Check 'firewall rule: unknown = null'  ($null -eq (Test-FirewallRuleOn 'No-Such-Rule'))
+    Set-Content "$work\own.json" '{}'
+    $threw = $false; try { Assert-TrustedOwner "$work\own.json" } catch { $threw = $true }
+    Check 'own backup file is trusted' (-not $threw)
+    $threw = $false; try { Assert-TrustedOwner "$env:SystemRoot\explorer.exe" } catch { $threw = $true }
+    Check 'file of another owner is refused' $threw
+    # same code as on the PC, but with this user instead of Administrators (no admin rights needed)
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    Protect-Folder "$work\locked" "O:${me}D:PAI(A;OICI;FA;;;$me)"
+    $acl = [IO.Directory]::GetAccessControl("$work\locked")
+    Check 'protected folder: no inherited or extra rights' ($acl.AreAccessRulesProtected -and $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]).Count -eq 1)
+    $null = cmd /c mklink /J "$work\fakestate" "$work\locked" 2>&1
+    $threw = $false; try { Protect-Folder "$work\fakestate" "O:${me}D:PAI(A;OICI;FA;;;$me)" } catch { $threw = $true }
+    cmd /c rmdir "$work\fakestate" | Out-Null
+    Check 'protected folder: junction refused' $threw
+
     # ------------------------------------------------------------ 6. read-only system info
     $w = Get-WindowsInfo
     Check "Windows info ($($w.EditionID), build $($w.Build), Home=$($w.IsHome))" ($w.EditionID -and $w.Build -gt 0)

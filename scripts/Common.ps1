@@ -27,9 +27,70 @@ function Get-WindowsInfo {
         EditionID = $cv.EditionID
         IsHome    = ($cv.EditionID -like 'Core*')       # Core, CoreSingleLanguage, CoreCountrySpecific
         Build     = [int]$cv.CurrentBuild
+        Patch     = "$($cv.CurrentBuild).$($cv.UBR)"    # exact monthly update level, e.g. 22631.4751
         Version   = $cv.DisplayVersion
         Name      = (Get-CimInstance Win32_OperatingSystem).Caption
     }
+}
+
+# Last day of security updates for Windows 11 Home/Pro. $null = unknown or another edition.
+# Source: https://learn.microsoft.com/lifecycle/products/windows-11-home-and-pro
+function Get-SupportEnd([int]$Build, [string]$EditionID) {
+    if ($EditionID -notlike 'Core*' -and $EditionID -notlike 'Professional*') { return $null }
+    $ends = @{ 22000 = '2023-10-10'; 22621 = '2024-10-08'; 22631 = '2025-11-11'
+               26100 = '2026-10-13'; 26200 = '2027-10-12'; 26300 = '2028-10-09' }
+    if ($ends.ContainsKey($Build)) { [datetime]$ends[$Build] } else { $null }
+}
+
+# ---------------------------------------------------------------- which PC is this?
+# Cloned PCs can all have the SAME computer name, so files are labelled with the hardware
+# serial number too (on a Dell: the Service Tag on the sticker).
+
+function Select-PcId([string]$Serial, [string]$Uuid, [string]$Mac) {
+    $s = $Serial.ToUpper() -replace '[^A-Z0-9]', ''
+    $junk = '^(TOBEFILLEDBYOEM|DEFAULTSTRING|SYSTEMSERIALNUMBER|SERIALNUMBER|NOTSPECIFIED|NOTAPPLICABLE|NONE|INVALID|OEM|0?123456789?0?|(.)\2*)$'
+    if ($s.Length -ge 4 -and $s -notmatch $junk) { return $s }
+    $u = $Uuid.ToUpper() -replace '[^A-F0-9]', ''
+    if ($u.Length -eq 32 -and $u -notmatch '^(.)\1*$' -and $u -notlike '03000200040005000006000700080009') { return "U$u" }
+    $m = $Mac.ToUpper() -replace '[^A-F0-9]', ''
+    if ($m.Length -eq 12 -and $m -notmatch '^(.)\1*$') { return "M$m" }
+    ''
+}
+
+function Get-PcId {
+    if ($null -eq $script:PcId) {
+        $serial = (Get-CimInstance Win32_BIOS -ErrorAction SilentlyContinue).SerialNumber
+        $uuid   = (Get-CimInstance Win32_ComputerSystemProduct -ErrorAction SilentlyContinue).UUID
+        $mac    = (Get-CimInstance Win32_NetworkAdapter -ErrorAction SilentlyContinue |
+                   Where-Object { $_.PNPDeviceID -like 'PCI*' -and $_.MACAddress } | Sort-Object MACAddress | Select-Object -First 1).MACAddress
+        $script:PcId = Select-PcId "$serial" "$uuid" "$mac"
+    }
+    $script:PcId
+}
+
+function Get-PcLabel {
+    $id = Get-PcId
+    if ($id) { "$($env:COMPUTERNAME)_$id" } else { $env:COMPUTERNAME }
+}
+
+# ---------------------------------------------------------------- protect our own folder
+# Normal users may create files in C:\ProgramData. Without this, a student could plant a fake
+# backup.json there and "Undo" would write it into the registry as administrator.
+
+function Protect-Folder([string]$Path, [string]$Sddl = 'O:BAD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)') {
+    $dir = [IO.Directory]::CreateDirectory($Path)
+    if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$Path is a link to another folder. Delete it and run again." }
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetSecurityDescriptorSddlForm($Sddl, [Security.AccessControl.AccessControlSections]'Owner, Access')
+    $dir.SetAccessControl($acl)
+}
+
+# A backup on the PC is only trusted if an administrator (or Windows) made it.
+function Assert-TrustedOwner([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $owner = [IO.File]::GetAccessControl($Path, [Security.AccessControl.AccessControlSections]::Owner).GetOwner([Security.Principal.SecurityIdentifier]).Value
+    $me    = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if (@('S-1-5-32-544', 'S-1-5-18', $me) -notcontains $owner) { throw "it was created by another user ($owner), not by this kit" }
 }
 
 # ---------------------------------------------------------------- logging
@@ -39,7 +100,7 @@ function Get-WindowsInfo {
 function Initialize-Log([string]$Kind) {
     $dir = Join-Path $StateDir 'logs'
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
-    $script:LogFile = Join-Path $dir ('{0}_{1}_{2:yyyyMMdd-HHmmss}.txt' -f $env:COMPUTERNAME, $Kind, (Get-Date))
+    $script:LogFile = Join-Path $dir ('{0}_{1}_{2:yyyyMMdd-HHmmss}.txt' -f (Get-PcLabel), $Kind, (Get-Date))
 }
 
 function Write-Log([string]$Msg, [string]$Level = 'INFO') {
@@ -86,12 +147,41 @@ function Copy-ToKit([string]$Path, [string]$Name) {
     } catch { $false }
 }
 
+# After a PC is renamed, its files from the old name are removed, so it is not listed twice.
+function Remove-OldNameFiles([string]$Prefix, [string]$Suffix) {
+    $id = Get-PcId
+    if (-not $id) { return }
+    $keep = "$Prefix$(Get-PcLabel)$Suffix"
+    Get-ChildItem -Path $KitLogDir -Filter "$($Prefix)*_$id$Suffix" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ne $keep } | Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
+# Finds this PC's spare backup on the USB stick. Matches the hardware ID, never only the name:
+# another PC's values must not be written here.
+function Find-KitBackup {
+    $id = Get-PcId
+    if (-not $id) { return $null }
+    foreach ($f in @(Get-ChildItem -Path $KitLogDir -Filter '*_backup.json' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)) {
+        try { if ((Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json).PcId -eq $id) { return $f.FullName } } catch { }
+    }
+    $null
+}
+
+# Finds cloned PCs in the combined inventory. Returns one message per problem for THIS PC.
+function Get-CloneWarnings($Rows, [string]$Id, [string]$Name, [string]$MachineSid) {
+    $others = @($Rows | Where-Object { $_.PcId -and $_.PcId -ne $Id })
+    $same = @($others | Where-Object { $_.Computer -eq $Name })
+    if ($Id -and $same) { "Same computer name '$Name' on another PC (serial $(($same | ForEach-Object { $_.PcId }) -join ', ')). Give every PC its own name: Settings > System > Rename this PC." }
+    $sid = @($others | Where-Object { $MachineSid -and $_.MachineSid -eq $MachineSid })
+    if ($Id -and $sid) { "Same Windows SID as PC serial $(($sid | ForEach-Object { $_.PcId }) -join ', '): cloned without Sysprep. After upgrading to 24H2 or newer, shared folders/printers between these PCs can refuse to sign in (Microsoft KB5070568)." }
+}
+
 # ---------------------------------------------------------------- backup file
 # backup.json keeps the ORIGINAL state of everything we change, so Undo can put it back.
 
 function New-State {
-    @{  Version = 2; Computer = $env:COMPUTERNAME; Created = (Get-Date).ToString('s')
-        PowerScheme = $null; CreatedPowerScheme = $null; TimeZone = $null
+    @{  Version = 3; Computer = $env:COMPUTERNAME; PcId = ''; Created = (Get-Date).ToString('s')
+        PowerScheme = $null; CreatedPowerScheme = $null; TimeZone = $null; DefragWasOff = $false
         Registry    = New-Object System.Collections.ArrayList
         CreatedKeys = New-Object System.Collections.ArrayList }
 }
@@ -105,7 +195,7 @@ function Read-Backup([string]$Path = $BackupFile) {
         if (-not $j) { throw "Backup file is empty: $Path" }
         foreach ($r in @($j.Registry))    { if ($r) { [void]$s.Registry.Add($r) } }
         foreach ($k in @($j.CreatedKeys)) { if ($k) { [void]$s.CreatedKeys.Add($k) } }
-        foreach ($n in 'Computer', 'Created', 'PowerScheme', 'CreatedPowerScheme', 'TimeZone') {
+        foreach ($n in 'Computer', 'PcId', 'Created', 'PowerScheme', 'CreatedPowerScheme', 'TimeZone', 'DefragWasOff') {
             if ($j.$n) { $s[$n] = $j.$n }
         }
     }
@@ -135,7 +225,8 @@ function Find-BackupEntry([string]$Id) {
 }
 
 # Saves the original state of one value (only the first time it is touched).
-function Backup-RegValue([string]$Scope, [string]$Root, [string]$Key, [string]$Name) {
+# -NoSave: the caller adds many entries and calls Save-Backup once, before changing anything.
+function Backup-RegValue([string]$Scope, [string]$Root, [string]$Key, [string]$Name, [switch]$NoSave) {
     $id = "$Scope|$Key|$Name"
     if (Find-BackupEntry $id) { return }
     $existed = $false; $old = $null; $kind = $null
@@ -152,7 +243,7 @@ function Backup-RegValue([string]$Scope, [string]$Root, [string]$Key, [string]$N
     }
     [void]$script:State.Registry.Add([pscustomobject]@{
         Id = $id; Scope = $Scope; Key = $Key; Name = $Name; Existed = $existed; Value = $old; Type = $kind })
-    Save-Backup   # save BEFORE changing anything
+    if (-not $NoSave) { Save-Backup }   # save BEFORE changing anything
 }
 
 function Set-RegValue {
@@ -182,6 +273,10 @@ function Set-Policy([string]$Key, [string]$Name, $Value, [string]$Type = 'DWord'
 # Numbered entries beyond the new list (from an older, longer list) are removed, with backup.
 function Set-RegList([string]$Scope, [string]$Root, [string]$Key, [string[]]$Items) {
     $Items = @($Items | Where-Object { $_ })
+    # Back up the whole list with ONE disk write (much faster on an HDD).
+    $before = $script:State.Registry.Count
+    for ($i = 1; $i -le $Items.Count; $i++) { Backup-RegValue $Scope $Root $Key "$i" -NoSave }
+    if ($script:State.Registry.Count -ne $before) { Save-Backup }
     for ($i = 0; $i -lt $Items.Count; $i++) {
         Set-RegValue -Scope $Scope -Root $Root -Key $Key -Name "$($i + 1)" -Value $Items[$i] -Type 'String'
     }
@@ -219,6 +314,41 @@ function Set-ServiceStart([string]$Service, [ValidateSet('Manual', 'Disabled')][
     Write-Log "  $Service -> $StartupType"
 }
 
+# 'site.com' -> '*://*.site.com/*' (also matches site.com itself); 'site.com/path' -> '*://*.site.com/path*'
+function ConvertTo-FirefoxPattern([string]$Site) {
+    if ($Site.Contains('/')) { "*://*.$Site*" } else { "*://*.$Site/*" }
+}
+
+# ---------------------------------------------------------------- firewall, defrag, WMI
+# These use COM and the registry, not WMI cmdlets: faster on an HDD, and they still work on a
+# PC whose WMI is damaged (seen in the lab: "Invalid namespace").
+
+function Get-FirewallState {
+    $fw = New-Object -ComObject HNetCfg.FwPolicy2
+    foreach ($p in @(@(1, 'Domain', 'DomainProfile'), @(2, 'Private', 'StandardProfile'), @(4, 'Public', 'PublicProfile'))) {
+        [pscustomobject]@{ Name = $p[1]; Key = $p[2]; On = [bool]$fw.FirewallEnabled($p[0]) }
+    }
+}
+
+# $null = rule not found
+function Test-FirewallRuleOn([string]$RuleId) {
+    $rules = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules' -ErrorAction SilentlyContinue
+    if (-not $rules -or -not $rules.$RuleId) { return $null }
+    $rules.$RuleId -match '\|Active=TRUE\|'
+}
+
+function Get-DefragTask {
+    $s = New-Object -ComObject Schedule.Service
+    $s.Connect()
+    $s.GetFolder('\Microsoft\Windows\Defrag').GetTask('ScheduledDefrag')
+}
+
+# Names of important WMI parts that are missing (empty = healthy).
+function Get-MissingWmi {
+    $have = @(Get-CimInstance -Namespace root/Microsoft/Windows -ClassName __NAMESPACE -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    @('Storage', 'TaskScheduler' | Where-Object { $have -notcontains $_ })
+}
+
 # ---------------------------------------------------------------- user profiles
 # Visual effects are per-user settings. We open the registry of every local profile and of
 # the Default profile (the template Windows copies for NEW accounts).
@@ -228,6 +358,12 @@ function Get-UserProfiles {
         Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' } |
         ForEach-Object { [pscustomobject]@{ Id = $_.PSChildName; Path = $_.GetValue('ProfileImagePath') } } |
         Where-Object { $_.Path -and (Test-Path -LiteralPath $_.Path) }
+}
+
+# The part of the SIDs that identifies this Windows installation. Equal on two PCs = cloned without Sysprep.
+function Get-MachineSid {
+    $p = @(Get-UserProfiles)[0]
+    if ($p) { $p.Id -replace '-\d+$', '' } else { '' }
 }
 
 # Returns one object per profile: Root = registry path to use, or Failed = $true.

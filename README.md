@@ -12,7 +12,7 @@ saves a backup before each change, and you can undo everything with one click.
 | `2-UNDO.bat` | Double-click to put every setting back |
 | `scripts\Optimize.ps1` | The settings are at the top (SETTINGS block) |
 | `scripts\Restore.ps1`, `scripts\Common.ps1` | Undo script and shared code |
-| `tests\Test-Kit.ps1` | Self-test. Needs no admin rights and changes nothing |
+| `tests\` | Self-tests. They need no admin rights and change nothing on the PC |
 | `logs\` | Created automatically on the USB stick (see below) |
 
 ## What it changes
@@ -28,28 +28,29 @@ saves a backup before each change, and you can undo everything with one click.
 | Cleanup | Storage Sense cleans temp files and Recycle Bin items older than 30 days, every week. **Never touches Downloads** | ✔* | ✔ |
 | Services | Only 2: telemetry (DiagTrack) disabled, Maps (MapsBroker) set to Manual | ✔ | ✔ |
 | Look | Best-performance visual effects for all users + new accounts. Windows no longer installs "suggested" apps for new accounts | ✔ | ✔ |
-| Websites | Edge + Chrome: YouTube, TikTok, Roblox, game sites, proxies/VPNs blocked; **18+ sites blocked**; no InPrivate/Incognito; SafeSearch forced; no extensions. See below | ✔ | ✔ |
+| Firewall | Turned back on for any network type where it was off (`TurnOnFirewall` setting) | ✔ | ✔ |
+| Websites | Edge + Chrome + Firefox: YouTube, TikTok, Roblox, game sites, proxies/VPNs blocked; **18+ sites blocked**; no private windows; SafeSearch forced (Edge, Chrome); no new extensions. See below | ✔ | ✔ |
 | Disk | Makes sure weekly defrag is on (important for HDDs) | ✔ | ✔ |
 | Temp files | Deletes temp files older than 7 days | ✔ | ✔ |
 
 \* These use Windows policies. Windows 11 Home may ignore some of them. That is harmless: nothing breaks, the setting just has no effect.
 
-**What it does NOT change:** Defender, Firewall, Windows Update services, network, audio, USB, printing,
+**What it does NOT change:** Defender, Windows Update services, network, audio, USB, printing,
 Windows Search, SysMain, startup apps. Startup apps are only *listed* in the log for you to review.
 
-**What it checks (read-only):** Defender, Firewall, Windows Update services, old "tweak" settings that block
-updates, and the firewall rules that let PCs share updates on the LAN. Problems show as yellow `WARN` lines.
-It reports them but does not change them.
+**What it only checks and reports (yellow `WARN` lines):** Defender and the age of its virus definitions, Windows versions
+that no longer get security updates, no updates for 60 days, paused updates, Windows Update services, old "tweak" settings
+that block updates, remote control programs (AnyDesk, TeamViewer...), damaged WMI, and cloned PCs with the same name or SID.
 
-## Website blocking (Edge and Chrome)
+## Website blocking (Edge, Chrome and Firefox)
 
 | What | How |
 |---|---|
-| YouTube, TikTok, Roblox, game sites | Edge/Chrome block list (`$BlockedSites` in `Optimize.ps1`). `youtube.com` also blocks `www.`, `m.`, and so on |
+| YouTube, TikTok, Roblox, game sites | Browser block list (`$BlockedSites` in `Optimize.ps1`). `youtube.com` also blocks `www.`, `m.`, and so on |
 | 18+ (adult) sites, malware | The browsers use the free **Cloudflare Family** DNS filter (`FamilyDns` setting) |
-| Adult search results | Google and Bing SafeSearch are forced on |
-| Hiding history | InPrivate / Incognito windows are turned off |
-| VPN/proxy tricks | Extensions can't be installed, and common proxy/VPN sites and other browser downloads are blocked |
+| Adult search results | Google and Bing SafeSearch are forced on in Edge and Chrome. Firefox has no such setting, so there only the 18+ *sites* are blocked |
+| Hiding history | InPrivate / Incognito / private windows are turned off |
+| VPN/proxy tricks | New extensions can't be installed, and common proxy/VPN sites and other browser downloads are blocked |
 | Built-in browser games | Edge "Surf" game and Chrome dinosaur game off |
 
 **To change the list:** edit `$BlockedSites` in `scripts\Optimize.ps1` (one site in quotes, comma between),
@@ -58,16 +59,31 @@ then run `1-OPTIMIZE.bat` again on each PC. A shorter list removes the old extra
 **Teacher PC:** put its name in `$NoBlockingOn` (default `'TEACHER-PC'`), so YouTube still works there for lessons.
 To see a PC's name: Settings > System > About.
 
-**Check after the first run:** open `edge://policy` and `chrome://policy`. The settings should be listed. Then try youtube.com,
-which should show "blocked by your organization".
+**Check after the first run:** open `edge://policy`, `chrome://policy` and (in Firefox) `about:policies`. The settings should be listed. Then try youtube.com,
+which should show a "blocked" page in all three browsers.
 
 **Limits (important):**
-- Only **Edge and Chrome** are controlled. The log shows a yellow warning if it finds Firefox, Brave, Opera, Vivaldi or
+- Only **Edge, Chrome and Firefox** are controlled. The log shows a yellow warning if it finds Brave, Opera, Vivaldi or
   Roblox on a PC. **Uninstall them.** With standard student accounts, students can't install most programs again.
 - The **Roblox/TikTok apps** (not the websites) are not blocked by the browser settings. The log warns if they are installed.
   To block apps and **phones on the school Wi-Fi**, use a filter on the router as well (AdGuard Home, Pi-hole or NextDNS).
-- If the Cloudflare Family server can't be reached, **Edge and Chrome open no websites**. The log checks this and
+- If the Cloudflare Family server can't be reached, **the browsers open no websites**. The log checks this and
   shows a warning. If your network blocks it, set `FamilyDns = ''`, run UNDO, then OPTIMIZE again.
+
+## Cloned PCs: give every PC its own name first
+
+If you copied one Windows to many PCs without Sysprep, all PCs have the **same name** (for example `DESKTOP-1FVDPN7`).
+The log warns about this. Same names cause network problems and make logs hard to read.
+
+1. On each PC: Settings > System > **Rename this PC** > `LAB-01`, `LAB-02`... > restart.
+2. Run `1-OPTIMIZE.bat` again. `inventory.csv` then shows the new name. Undo still works after a rename.
+
+Files are labelled with the PC's **serial number** (on a Dell: the Service Tag on the sticker), so cloned PCs never
+overwrite each other's logs or backups, even before you rename them.
+
+If the log also says "**cloned without Sysprep**", the PCs share one Windows SID. Microsoft says this can break sign-in to shared
+folders and printers after upgrading to 24H2 or newer ([KB5070568](https://support.microsoft.com/help/5070568)).
+Renaming does not fix it. The fix is a new image made with Sysprep.
 
 ## Before you start (one time)
 
@@ -93,18 +109,19 @@ If something breaks: double-click `2-UNDO.bat` on that PC and restart.
 
 | File | Content |
 |---|---|
-| `inventory.csv` | One row per PC: model, RAM, HDD/SSD, free space, Windows version, last update date, old time zone. Open it in Excel and upgrade the worst PCs first |
-| `PCNAME_optimize_....txt` | Full log of each run |
-| `PCNAME_backup.json` | Spare copy of the backup. Undo uses it if the backup on the PC is lost |
+| `inventory.csv` | One row per PC: model, RAM, HDD/SSD, free space, serial number, Windows version and patch level, last day of security updates, last update date, old time zone. Open it in Excel and upgrade the worst PCs first |
+| `PCNAME_SERIAL_optimize_....txt` | Full log of each run |
+| `PCNAME_SERIAL_backup.json` | Spare copy of the backup. Undo uses it if the backup on the PC is lost, and only on the PC with that serial number |
 
 Everything is also saved on each PC in `C:\ProgramData\SchoolPCOptimize\`. If you pull the USB stick out
-too early, nothing is lost. Only the copy to the stick is missing.
+too early, nothing is lost. Only the copy to the stick is missing. Only administrators can open that folder.
 
 ### Running from a shared folder instead of USB
 
 Share the folder from your PC (for example `\\TEACHER-PC\SchoolPC`) and open the `.bat` with that
 `\\...` path. **Don't use a mapped drive letter like `Z:`**, because the administrator window cannot see it.
 Several PCs can run at the same time. Each PC writes its own files.
+**Give only your admin account access to this share**: anyone who can edit the scripts can control every PC that runs them.
 
 ## Good to know
 
@@ -113,6 +130,7 @@ Several PCs can run at the same time. Each PC writes its own files.
 - **To switch an option OFF later** (for example `DisableOneDrive` from `$true` to `$false`): run `2-UNDO.bat`
   first, change the setting, then run `1-OPTIMIZE.bat` again. Re-running alone does not remove settings
   that were already applied.
+- If Undo runs on a PC where the kit turned the Firewall on, Undo turns it **off** again, as it was. Turn it on yourself in Windows Security.
 - Edge will say "*Your browser is managed by your organization*", and Windows Update will say "*Some settings
   are managed by your organization*". That is normal: it comes from the settings above.
 - Sign out other users first. A profile that is in use by fast user switching cannot be updated, and the log shows an error.
@@ -130,17 +148,20 @@ Several PCs can run at the same time. Each PC writes its own files.
 
 ## Testing status
 
-`tests\Test-Kit.ps1` checks that all scripts parse in PowerShell 5.1 and contain only ASCII characters, and that the `.bat` files use
-CRLF line endings. It also tests the full backup → change → re-run → undo cycle for every registry value type, plus
-damaged-backup detection and the safe temp cleanup (it never follows junctions). Run it with:
+Run both as a normal user (not as administrator):
 
 ```
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-Kit.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-FullRun.ps1
 ```
 
-It also tests browser block lists (writing, shortening on re-run, undo) and checks the real `$BlockedSites` list.
-All browser policy names were checked against the installed Edge 159 and Chrome 159 program files.
+- `Test-Kit.ps1` checks the building blocks: script syntax, backup and undo of every registry value type, browser lists,
+  damaged or planted backups, folder protection, safe temp cleanup, PC identification.
+- `Test-FullRun.ps1` runs the real optimize and undo scripts from start to end as several cloned PCs, including one with damaged
+  WMI, firewall off and defrag off. Commands that change Windows are simulated.
 
-**Not yet tested on a real lab PC:** the full optimize/undo run as administrator (services, power plan,
-time zone, other user profiles, browser blocking actually showing in `edge://policy` / `chrome://policy`),
-Windows 11 Home, and the UAC prompt of the `.bat` files. The 2-PC test above covers these.
+**Seen working on real lab PCs (Dell OptiPlex 3000, Windows 11 Pro 23H2, 19 Dec 2026, previous kit version):** the full optimize run,
+the UAC prompt, and running it a second time.
+
+**Not yet tested on a real PC:** `2-UNDO.bat`, the changes made after 19 Dec 2026 (Firefox blocking, turning the firewall on,
+folder protection), browser blocking confirmed in `edge://policy` / `chrome://policy` / `about:policies`, and Windows 11 Home.

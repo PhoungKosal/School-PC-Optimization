@@ -2,7 +2,7 @@
   School PC Optimization: safe, reversible tuning for Windows 11 Home/Pro lab PCs.
   Start it with 1-OPTIMIZE.bat. Undo everything with 2-UNDO.bat.
   Safe to run more than once: the FIRST run's original values are kept for Undo.
-  Security is never turned off: Defender, Firewall and Windows Update stay on.
+  Optimizing never turns security off: Defender, Firewall and Windows Update stay on.
 #>
 
 # ================= SETTINGS: change these to fit your school =================
@@ -17,14 +17,15 @@ $Config = @{
     DisableTelemetry       = $true   # turn off the DiagTrack data-collection service
     EnableStorageSense     = $true   # Windows cleans temp files + old Recycle Bin items weekly (never Downloads)
     CleanTempOlderThanDays = 7
+    TurnOnFirewall         = $true   # turn Windows Firewall back on if someone turned it off
 
-    # ---- Website blocking in Edge + Chrome (lists below)
+    # ---- Website blocking in Edge + Chrome + Firefox (lists below)
     BlockWebsites          = $true   # block $BlockedSites, no InPrivate/Incognito, SafeSearch forced
     FamilyDns              = 'https://family.cloudflare-dns.com/dns-query'  # blocks 18+ and malware sites. '' = off
     BlockExtensions        = $true   # students cannot add browser extensions (stops VPN/proxy extensions)
 }
 
-# Blocked in Edge and Chrome. "youtube.com" also blocks www.youtube.com, m.youtube.com, ...
+# Blocked in Edge, Chrome and Firefox. "youtube.com" also blocks www.youtube.com, m.youtube.com, ...
 # A path blocks only that part of a site, e.g. 'mozilla.org/firefox'.
 $BlockedSites = @(
     # Video / social
@@ -45,10 +46,13 @@ $NoBlockingOn = @('TEACHER-PC')     # PC names where websites are NOT blocked (t
 
 . (Join-Path $PSScriptRoot 'Common.ps1')
 Assert-Admin
+$protectError = $null
+try { Protect-Folder $StateDir } catch { $protectError = $_.Exception.Message }
 Initialize-Log 'optimize'
 
 $win = Get-WindowsInfo
-Write-Log "=== Optimizing $env:COMPUTERNAME - $($win.Name) $($win.Version) (build $($win.Build), $($win.EditionID)) ==="
+Write-Log "=== Optimizing $env:COMPUTERNAME (serial $(Get-PcId)) - $($win.Name) $($win.Version) (build $($win.Patch), $($win.EditionID)) ==="
+if ($protectError) { Write-Log "Could not protect $StateDir from changes by students: $protectError" WARN }
 if ($win.Build -lt 22000) { Write-Log 'This is not Windows 11. Most steps still work, but the kit is tested for Windows 11.' WARN }
 if ($win.IsHome)          { Write-Log 'Windows 11 HOME: the feature-update delay is skipped (Home ignores it). Everything else is applied.' WARN }
 
@@ -68,97 +72,30 @@ $blockHere = $Config.BlockWebsites -and (@($NoBlockingOn) -notcontains $env:COMP
 if ($bad) { foreach ($b in $bad) { Write-Log "SETTINGS ERROR: $b" ERROR }; Write-Log 'Nothing was changed. Fix the SETTINGS block in Optimize.ps1.' ERROR; $null = Copy-ToKit $script:LogFile; exit 2 }
 
 # ---- Backup: a damaged backup means we no longer know the original values. Stop.
-try { Read-Backup } catch {
-    Write-Log "The backup file is damaged: $BackupFile ($($_.Exception.Message))" ERROR
-    Write-Log "Nothing was changed. A copy may be on the USB stick: logs\$($env:COMPUTERNAME)_backup.json - copy it to $BackupFile, or delete the damaged file to start fresh." ERROR
+try { Assert-TrustedOwner $BackupFile; Read-Backup } catch {
+    Write-Log "The backup file cannot be used: $BackupFile ($($_.Exception.Message))" ERROR
+    $spare = Find-KitBackup
+    if ($spare) { Write-Log "Nothing was changed. Delete that file, then run 2-UNDO.bat: it will use this PC's copy on the USB stick ($(Split-Path $spare -Leaf))." ERROR }
+    else        { Write-Log 'Nothing was changed. No copy for this PC is on the USB stick. Delete that file to start fresh (Undo will then not know the older values).' ERROR }
     $null = Copy-ToKit $script:LogFile
     exit 3
 }
 if ($script:State.Registry.Count -gt 0) { Write-Log "Earlier run found (backup from $($script:State.Created)). Original values are kept." }
+$script:State.PcId     = Get-PcId              # also upgrades backups made by older kit versions
+$script:State.Computer = $env:COMPUTERNAME
+if (-not $script:State.TimeZone) { $script:State.TimeZone = (Get-TimeZone).Id }
+Save-Backup
 
-$inventoryFile = Join-Path $StateDir "inventory_$($env:COMPUTERNAME).csv"
+$inventoryFile    = Join-Path $StateDir "inventory_$(Get-PcLabel).csv"
+$inventoryColumns = 'Computer', 'PcId', 'Model', 'Windows', 'Edition', 'Version', 'Build', 'SecurityUpdatesUntil', 'CPU', 'RAM_GB', 'DiskType',
+                    'DiskModel', 'DiskSizeGB', 'FreeGB_C', 'LastUpdate', 'TimeZoneBefore', 'CheckedOn', 'MachineSid'
+Get-ChildItem -Path $StateDir -Filter 'inventory_*.csv' | Where-Object { $_.FullName -ne $inventoryFile } | Remove-Item -Force -ErrorAction SilentlyContinue
 
 try {
-    # ------------------------------------------------------------------ read-only checks
-    Invoke-Step 'Record hardware inventory' {
-        $cs   = Get-CimInstance Win32_ComputerSystem
-        $cpu  = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
-        $ram  = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1)
-        $drv  = $env:SystemDrive.Substring(0, 1)
-        $vol  = Get-Volume -DriveLetter $drv
-        $disk = $null
-        try {
-            $num  = (Get-Partition -DriveLetter $drv -ErrorAction Stop | Select-Object -First 1).DiskNumber
-            $disk = Get-PhysicalDisk | Where-Object { $_.DeviceId -eq "$num" } | Select-Object -First 1
-        } catch { }
-        $type = 'Unknown'
-        if ($disk) {
-            $type = "$($disk.MediaType)"
-            # Old disks often report "Unspecified": a spinning disk has a spindle speed.
-            if ($type -eq 'Unspecified' -and $disk.SpindleSpeed -gt 0 -and $disk.SpindleSpeed -lt [uint32]::MaxValue) { $type = 'HDD' }
-        }
-        $lastUpdate = ''
-        try {
-            $hf = Get-HotFix -ErrorAction Stop | Where-Object { $_.InstalledOn } | Sort-Object InstalledOn -Descending | Select-Object -First 1
-            if ($hf) { $lastUpdate = $hf.InstalledOn.ToString('yyyy-MM-dd') }
-        } catch { }
-        $row = [pscustomobject][ordered]@{
-            Computer       = $env:COMPUTERNAME
-            Model          = ("$($cs.Manufacturer) $($cs.Model)").Trim()
-            Windows        = $win.Name
-            Edition        = $win.EditionID
-            Version        = $win.Version
-            Build          = $win.Build
-            CPU            = "$cpu".Trim()
-            RAM_GB         = $ram
-            DiskType       = $type
-            DiskModel      = if ($disk) { $disk.FriendlyName } else { 'Unknown' }
-            DiskSizeGB     = if ($disk) { [math]::Round($disk.Size / 1GB) } else { '' }
-            FreeGB_C       = [math]::Round($vol.SizeRemaining / 1GB, 1)
-            LastUpdate     = $lastUpdate
-            TimeZoneBefore = (Get-TimeZone).Id
-            CheckedOn      = (Get-Date).ToString('yyyy-MM-dd HH:mm')
-        }
-        $row | Export-Csv -Path $inventoryFile -NoTypeInformation -Encoding UTF8
-        Write-Log "  $($row.Model) | RAM $ram GB | disk $type $($row.DiskModel) | C: free $($row.FreeGB_C) GB | last update $lastUpdate"
-        if ($ram -lt 4)           { Write-Log '  Less than 4 GB RAM: upgrade RAM on this PC first.' WARN }
-        if ($row.FreeGB_C -lt 20) { Write-Log '  Less than 20 GB free on C: - Windows updates may fail.' WARN }
-    }
-
-    Invoke-Step 'Check security and update health (read-only, nothing changed)' {
-        try {
-            $mp = Get-MpComputerStatus -ErrorAction Stop
-            if ($mp.AMRunningMode -and $mp.AMRunningMode -ne 'Normal') { Write-Log "  Defender is in '$($mp.AMRunningMode)' - another antivirus is protecting this PC" }
-            elseif (-not $mp.RealTimeProtectionEnabled) { Write-Log '  Defender real-time protection is OFF - turn it on in Windows Security' WARN }
-            else { Write-Log '  Defender: on' }
-        } catch {
-            $av = @(Get-CimInstance -Namespace root\SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction SilentlyContinue | ForEach-Object { $_.displayName })
-            if ($av) { Write-Log "  Antivirus: $($av -join ', ')" } else { Write-Log '  No antivirus found!' WARN }
-        }
-        foreach ($fw in @(Get-NetFirewallProfile -ErrorAction SilentlyContinue)) {
-            if ("$($fw.Enabled)" -ne 'True') { Write-Log "  Firewall '$($fw.Name)' profile is OFF" WARN }
-        }
-        foreach ($svc in 'wuauserv', 'UsoSvc', 'BITS', 'DoSvc', 'CryptSvc', 'WaaSMedicSvc', 'WinDefend', 'mpssvc') {
-            $sk = "HKLM:\SYSTEM\CurrentControlSet\Services\$svc"
-            if ((Test-Path $sk) -and (Get-ItemProperty $sk).Start -eq 4) { Write-Log "  Service $svc is DISABLED - Windows Update/security will not work properly" WARN }
-        }
-        $wuPol = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' -ErrorAction SilentlyContinue
-        $auPol = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -ErrorAction SilentlyContinue
-        if ($auPol.NoAutoUpdate -eq 1)                               { Write-Log '  Policy NoAutoUpdate=1: automatic updates are turned OFF by an old tweak' WARN }
-        if ($wuPol.DisableWindowsUpdateAccess -eq 1)                 { Write-Log '  Policy DisableWindowsUpdateAccess=1: Windows Update is blocked' WARN }
-        if ($wuPol.DoNotConnectToWindowsUpdateInternetLocations -eq 1) { Write-Log '  Policy blocks Windows Update internet servers' WARN }
-        if ($wuPol.WUServer)                                         { Write-Log "  Updates come from a WSUS server: $($wuPol.WUServer)" }
-        foreach ($rule in 'DeliveryOptimization-TCP-In', 'DeliveryOptimization-UDP-In') {
-            $r = Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue
-            if ($r -and "$($r.Enabled)" -ne 'True') { Write-Log "  Firewall rule $rule is off - PCs cannot share updates on the LAN" WARN }
-        }
-    }
-
-    # ------------------------------------------------------------------ time
+    # ------------------------------------------------------------------ time (first, so all later times in the log are right)
     if ($Config.TimeZone) {
         Invoke-Step "Time zone ($($Config.TimeZone)) and correct clock" {
             $tz = Get-TimeZone
-            if (-not $script:State.TimeZone) { $script:State.TimeZone = $tz.Id; Save-Backup }
             if ($tz.Id -ne $Config.TimeZone) {
                 Set-TimeZone -Id $Config.TimeZone -ErrorAction Stop
                 Write-Log "  changed from '$($tz.Id)' to '$($Config.TimeZone)'" WARN
@@ -176,14 +113,129 @@ try {
             Start-Service W32Time -ErrorAction SilentlyContinue
             if ($reload) { $null = w32tm /config /update 2>&1 }
             $synced = $false
+            $before = [DateTime]::UtcNow; $sw = [Diagnostics.Stopwatch]::StartNew()
             for ($i = 0; $i -lt 2 -and -not $synced; $i++) {
                 $null = w32tm /resync /rediscover 2>&1
                 $synced = ($LASTEXITCODE -eq 0)
                 if (-not $synced) { Start-Sleep -Seconds 3 }
             }
+            $off = [math]::Round((([DateTime]::UtcNow - $before) - $sw.Elapsed).TotalMinutes)
+            if ($off) { Write-Log "  the clock was $([math]::Abs($off)) minute(s) $(if ($off -lt 0) { 'fast' } else { 'slow' }) - corrected. If it happens again, replace the CR2032 battery." }
             if ($synced) { Write-Log "  clock synced: $(Get-Date -Format 'yyyy-MM-dd HH:mm')" }
             else { Write-Log "  could not sync the clock (no internet?). PC time is $(Get-Date -Format 'yyyy-MM-dd HH:mm') - check it." WARN }
         }
+    }
+
+    # ------------------------------------------------------------------ read-only checks
+    Invoke-Step 'Record hardware inventory' {
+        $cs   = Get-CimInstance Win32_ComputerSystem
+        $cpu  = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
+        $ram  = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1)
+        $drv  = $env:SystemDrive.Substring(0, 1)
+        $free = [math]::Round((New-Object IO.DriveInfo $env:SystemDrive).AvailableFreeSpace / 1GB, 1)
+        $disk = $null; $diskModel = 'Unknown'; $type = 'Unknown'
+        try {
+            $num  = (Get-Partition -DriveLetter $drv -ErrorAction Stop | Select-Object -First 1).DiskNumber
+            $disk = Get-PhysicalDisk -ErrorAction Stop | Where-Object { $_.DeviceId -eq "$num" } | Select-Object -First 1
+            if ($disk) { $diskModel = $disk.FriendlyName }
+        } catch { }
+        if (-not $disk) {      # storage cmdlets broken: the older class still gives model and size
+            try {
+                $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'" -ErrorAction Stop |
+                        Get-CimAssociatedInstance -ResultClassName Win32_DiskPartition -ErrorAction Stop | Select-Object -First 1 |
+                        Get-CimAssociatedInstance -ResultClassName Win32_DiskDrive -ErrorAction Stop | Select-Object -First 1
+                if ($disk) { $diskModel = $disk.Model }
+            } catch { }
+        } else {
+            $type = "$($disk.MediaType)"
+            # Old disks often report "Unspecified": a spinning disk has a spindle speed.
+            if ($type -eq 'Unspecified' -and $disk.SpindleSpeed -gt 0 -and $disk.SpindleSpeed -lt [uint32]::MaxValue) { $type = 'HDD' }
+        }
+        $lastUpdate = ''; $updateAge = $null
+        try {
+            $hf = Get-HotFix -ErrorAction Stop | Where-Object { $_.InstalledOn } | Sort-Object InstalledOn -Descending | Select-Object -First 1
+            if ($hf) { $lastUpdate = $hf.InstalledOn.ToString('yyyy-MM-dd'); $updateAge = ((Get-Date) - $hf.InstalledOn).Days }
+        } catch { }
+        $supportEnd = Get-SupportEnd $win.Build $win.EditionID
+        $row = [pscustomobject][ordered]@{
+            Computer       = $env:COMPUTERNAME
+            PcId           = Get-PcId
+            Model          = ("$($cs.Manufacturer) $($cs.Model)").Trim()
+            Windows        = $win.Name
+            Edition        = $win.EditionID
+            Version        = $win.Version
+            Build          = $win.Patch
+            SecurityUpdatesUntil = if ($supportEnd) { $supportEnd.ToString('yyyy-MM-dd') } else { '' }
+            CPU            = "$cpu".Trim()
+            RAM_GB         = $ram
+            DiskType       = $type
+            DiskModel      = $diskModel
+            DiskSizeGB     = if ($disk) { [math]::Round($disk.Size / 1GB) } else { '' }
+            FreeGB_C       = $free
+            LastUpdate     = $lastUpdate
+            TimeZoneBefore = $script:State.TimeZone
+            CheckedOn      = (Get-Date).ToString('yyyy-MM-dd HH:mm')
+            MachineSid     = Get-MachineSid
+        }
+        $row | Export-Csv -Path $inventoryFile -NoTypeInformation -Encoding UTF8
+        Write-Log "  $($row.Model) | RAM $ram GB | disk $type $($row.DiskModel) | C: free $($row.FreeGB_C) GB | last update $lastUpdate"
+        if ($ram -lt 4)           { Write-Log '  Less than 4 GB RAM: upgrade RAM on this PC first.' WARN }
+        if ($free -lt 20)         { Write-Log '  Less than 20 GB free on C: - Windows updates may fail.' WARN }
+        if ($supportEnd -and (Get-Date).Date -gt $supportEnd) {
+            Write-Log "  Windows 11 $($win.Version) gets NO security updates since $($supportEnd.ToString('yyyy-MM-dd')). Upgrade it: Settings > Windows Update." WARN
+        }
+        if ($updateAge -gt 60)    { Write-Log "  Last Windows update was $updateAge days ago ($lastUpdate). Open Settings > Windows Update and install everything." WARN }
+    }
+
+    Invoke-Step 'Check security and update health' {
+        try {
+            $mp = Get-MpComputerStatus -ErrorAction Stop
+            if ($mp.AMRunningMode -and $mp.AMRunningMode -ne 'Normal') { Write-Log "  Defender is in '$($mp.AMRunningMode)' - another antivirus is protecting this PC" }
+            elseif (-not $mp.RealTimeProtectionEnabled) { Write-Log '  Defender real-time protection is OFF - turn it on in Windows Security' WARN }
+            else { Write-Log '  Defender: on' }
+            if ($mp.AMRunningMode -eq 'Normal' -and $mp.AntivirusSignatureAge -gt 14) { Write-Log "  Defender virus definitions are $($mp.AntivirusSignatureAge) days old - open Windows Security and update" WARN }
+        } catch {
+            $av = @(Get-CimInstance -Namespace root\SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction SilentlyContinue | ForEach-Object { $_.displayName })
+            if ($av) { Write-Log "  Antivirus: $($av -join ', ')" } else { Write-Log '  No antivirus found!' WARN }
+        }
+        foreach ($svc in 'wuauserv', 'UsoSvc', 'BITS', 'DoSvc', 'CryptSvc', 'WaaSMedicSvc', 'WinDefend', 'mpssvc') {
+            $sk = "HKLM:\SYSTEM\CurrentControlSet\Services\$svc"
+            if ((Test-Path $sk) -and (Get-ItemProperty $sk).Start -eq 4) { Write-Log "  Service $svc is DISABLED - Windows Update/security will not work properly" WARN }
+        }
+        $wuPol = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' -ErrorAction SilentlyContinue
+        $auPol = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -ErrorAction SilentlyContinue
+        if ($auPol.NoAutoUpdate -eq 1)                               { Write-Log '  Policy NoAutoUpdate=1: automatic updates are turned OFF by an old tweak' WARN }
+        if ($wuPol.DisableWindowsUpdateAccess -eq 1)                 { Write-Log '  Policy DisableWindowsUpdateAccess=1: Windows Update is blocked' WARN }
+        if ($wuPol.DoNotConnectToWindowsUpdateInternetLocations -eq 1) { Write-Log '  Policy blocks Windows Update internet servers' WARN }
+        if ($wuPol.WUServer)                                         { Write-Log "  Updates come from a WSUS server: $($wuPol.WUServer)" }
+        foreach ($rule in 'DeliveryOptimization-TCP-In', 'DeliveryOptimization-UDP-In') {
+            if ((Test-FirewallRuleOn $rule) -eq $false) { Write-Log "  Firewall rule $rule is off - PCs cannot share updates on the LAN" WARN }
+        }
+        $paused = [datetime]::MinValue
+        $pause  = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings' -ErrorAction SilentlyContinue).PauseUpdatesExpiryTime
+        if ($pause -and [datetime]::TryParse($pause, [ref]$paused) -and $paused -gt (Get-Date)) {
+            Write-Log "  Windows Update is PAUSED until $($paused.ToString('yyyy-MM-dd')) - press 'Resume updates' in Settings > Windows Update" WARN
+        }
+        $remote = @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services' -ErrorAction SilentlyContinue |
+                    Where-Object { $_.PSChildName -match '^(AnyDesk|TeamViewer|RustDesk|UltraViewer|uvnc_service|tvnserver)' } | ForEach-Object { $_.PSChildName })
+        if ($remote) { Write-Log "  Remote control software installed: $($remote -join ', '). Keep it only if YOU use it: update it and set a strong password. Otherwise uninstall it." WARN }
+        $missing = @(Get-MissingWmi)
+        if ($missing) {
+            Write-Log "  Windows management (WMI) is damaged: $($missing -join ', ') missing. The kit works around it, but repair it. In an administrator window run: DISM /Online /Cleanup-Image /RestoreHealth   then: sfc /scannow   then: winmgmt /salvagerepository   then restart." WARN
+        }
+    }
+
+    Invoke-Step 'Windows Firewall on for every network type' {
+        foreach ($fw in @(Get-FirewallState)) {
+            if ($fw.On) { continue }
+            if (-not $Config.TurnOnFirewall) { Write-Log "  Firewall '$($fw.Name)' is OFF" WARN; continue }
+            Backup-RegValue 'HKLM' 'HKLM:' "SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\$($fw.Key)" 'EnableFirewall'
+            $null = netsh advfirewall set "$($fw.Name.ToLower())profile" state on 2>&1
+            Write-Log "  Firewall '$($fw.Name)' was OFF - turned on. If a classroom program stops working, allow it in Windows Security > Firewall." WARN
+        }
+        $off = @(Get-FirewallState | Where-Object { -not $_.On })
+        if ($off -and $Config.TurnOnFirewall) { throw "still off: $(($off | ForEach-Object { $_.Name }) -join ', ') (set by a policy or another security program?)" }
+        if (-not $off) { Write-Log '  on: Domain, Private, Public' }
     }
 
     # ------------------------------------------------------------------ updates
@@ -256,7 +308,7 @@ try {
 
     if ($Config.BlockWebsites -and -not $blockHere) { Write-Log "--- Website blocking skipped: $env:COMPUTERNAME is listed in NoBlockingOn" }
     if ($blockHere) {
-        Invoke-Step 'Website blocking in Edge + Chrome' {
+        Invoke-Step 'Website blocking in Edge + Chrome + Firefox' {
             $sites = @($BlockedSites | ForEach-Object { "$_".Trim().ToLower() } | Where-Object { $_ } | Select-Object -Unique)
             $browsers = @(
                 @{ Key = 'SOFTWARE\Policies\Microsoft\Edge'; Private = 'InPrivateModeAvailability' }
@@ -277,16 +329,28 @@ try {
             Set-Policy 'SOFTWARE\Policies\Microsoft\Edge' 'ForceBingSafeSearch' 2   # 2 = strict
             Set-Policy 'SOFTWARE\Policies\Microsoft\Edge' 'AllowSurfGame' 0         # built-in Edge game
             Set-Policy 'SOFTWARE\Policies\Google\Chrome'  'AllowDinosaurEasterEgg' 0 # built-in Chrome game
+            # Firefox uses its own policy names (https://mozilla.github.io/policy-templates/).
+            $ff = 'SOFTWARE\Policies\Mozilla\Firefox'
+            Set-PolicyList "$ff\WebsiteFilter\Block"      @($sites        | ForEach-Object { ConvertTo-FirefoxPattern $_ })
+            Set-PolicyList "$ff\WebsiteFilter\Exceptions" @($AllowedSites | ForEach-Object { ConvertTo-FirefoxPattern $_ })
+            Set-Policy $ff 'DisablePrivateBrowsing' 1
+            if ($Config.FamilyDns) {
+                Set-Policy "$ff\DNSOverHTTPS" 'Enabled' 1
+                Set-Policy "$ff\DNSOverHTTPS" 'ProviderURL' $Config.FamilyDns 'String'
+                Set-Policy "$ff\DNSOverHTTPS" 'Locked' 1
+                Set-Policy "$ff\DNSOverHTTPS" 'Fallback' 0      # never fall back to unfiltered DNS
+            }
+            # Blocks NEW add-ons only. (ExtensionSettings "blocked" would delete installed ones: no undo.)
+            if ($Config.BlockExtensions) { Set-Policy "$ff\InstallAddonsPermission" 'Default' 0 }
             $adult = if ($Config.FamilyDns) { '18+ sites blocked by family DNS' } else { '18+ filter OFF' }
-            Write-Log "  $($sites.Count) sites blocked; $adult; InPrivate/Incognito off; SafeSearch forced"
-            Write-Log '  Takes effect when the browser is reopened. Check on the PC: edge://policy and chrome://policy'
+            Write-Log "  $($sites.Count) sites blocked; $adult; private windows off; SafeSearch forced (Edge, Chrome)"
+            Write-Log '  Takes effect when the browser is reopened. Check on the PC: edge://policy, chrome://policy, about:policies (Firefox)'
         }
 
         Invoke-Step 'Look for other browsers and game apps (read-only)' {
             $found = @()
-            $machine = @("$env:ProgramFiles\Mozilla Firefox\firefox.exe", "${env:ProgramFiles(x86)}\Mozilla Firefox\firefox.exe",
-                         "$env:ProgramFiles\BraveSoftware\Brave-Browser\Application\brave.exe", "$env:ProgramFiles\Opera\opera.exe")
-            $perUser = @('AppData\Local\Mozilla Firefox\firefox.exe', 'AppData\Local\Programs\Opera\opera.exe',
+            $machine = @("$env:ProgramFiles\BraveSoftware\Brave-Browser\Application\brave.exe", "$env:ProgramFiles\Opera\opera.exe")
+            $perUser = @('AppData\Local\Programs\Opera\opera.exe',
                          'AppData\Local\Programs\Opera GX\opera.exe', 'AppData\Local\BraveSoftware\Brave-Browser\Application\brave.exe',
                          'AppData\Local\Vivaldi\Application\vivaldi.exe', 'AppData\Local\Roblox\Versions')
             foreach ($p in $machine) { if (Test-Path -LiteralPath $p) { $found += $p } }
@@ -297,7 +361,7 @@ try {
                 $found += @(Get-AppxPackage -AllUsers -ErrorAction Stop | Where-Object { $_.Name -match 'Roblox|TikTok' } |
                             ForEach-Object { "Store app $($_.Name)" } | Select-Object -Unique)
             } catch { }
-            foreach ($f in $found) { Write-Log "  found: $f - NOT controlled by the Edge/Chrome blocking. Uninstall it." WARN }
+            foreach ($f in $found) { Write-Log "  found: $f - NOT controlled by the website blocking. Uninstall it (Settings > Apps > Installed apps)." WARN }
             if (-not $found) { Write-Log '  none found' }
         }
     }
@@ -334,9 +398,12 @@ try {
     }
 
     Invoke-Step 'Keep weekly disk optimization (defrag) on' {
-        $t = Get-ScheduledTask -TaskPath '\Microsoft\Windows\Defrag\' -TaskName 'ScheduledDefrag' -ErrorAction Stop
-        if ($t.State -eq 'Disabled') { $null = Enable-ScheduledTask -InputObject $t; Write-Log '  was off - turned on' }
-        else { Write-Log '  already on' }
+        $t = Get-DefragTask
+        if (-not $t.Enabled) {
+            $script:State.DefragWasOff = $true; Save-Backup
+            $t.Enabled = $true
+            Write-Log '  was off - turned on'
+        } else { Write-Log '  already on' }
     }
 
     Invoke-Step "Delete temp files older than $($Config.CleanTempOlderThanDays) days" {
@@ -364,7 +431,11 @@ try {
             $do = Get-DOConfig -ErrorAction Stop
             Write-Log "  Delivery Optimization mode: $($do.DownloadMode) (set by $($do.DownloadModeProvider))"
             if ("$($do.DownloadMode)" -ne 'Lan') { Write-Log '  Delivery Optimization is not in LAN mode yet - check again after restart' WARN }
-        } catch { Write-Log '  could not read Delivery Optimization status (normal on some builds)' }
+        } catch {
+            $mode = (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization' -ErrorAction SilentlyContinue).DODownloadMode
+            if ($mode -eq 1) { Write-Log '  Delivery Optimization: LAN mode is set (live status not readable on this PC)' }
+            else             { Write-Log '  Delivery Optimization: LAN mode is NOT set' WARN }
+        }
         $ah = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings' -ErrorAction SilentlyContinue
         Write-Log "  active hours: $($ah.ActiveHoursStart):00-$($ah.ActiveHoursEnd):00"
         $mp = Get-MpComputerStatus -ErrorAction SilentlyContinue
@@ -375,7 +446,7 @@ try {
             $tcp = New-Object Net.Sockets.TcpClient
             try { $reach = $tcp.ConnectAsync($dohHost, 443).Wait(4000) -and $tcp.Connected } catch { $reach = $false } finally { $tcp.Close() }
             if ($reach) { Write-Log "  family DNS server reachable: $dohHost" }
-            else { Write-Log "  CANNOT reach $dohHost - Edge/Chrome will not open websites! Check the internet. If your network blocks it: set FamilyDns = '' then run UNDO and OPTIMIZE again." WARN }
+            else { Write-Log "  CANNOT reach $dohHost - Edge, Chrome and Firefox will not open websites! Check the internet. If your network blocks it: set FamilyDns = '' then run UNDO and OPTIMIZE again." WARN }
         }
     }
 }
@@ -385,14 +456,20 @@ finally {
 
 # ---- Copy results to the USB stick / shared folder
 if ($kitOk) {
-    $copiedBackup    = Copy-ToKit $BackupFile "$($env:COMPUTERNAME)_backup.json"
+    $label           = Get-PcLabel
+    $copiedBackup    = Copy-ToKit $BackupFile "$($label)_backup.json"
     $copiedInventory = Copy-ToKit $inventoryFile
     $copied = $copiedBackup -and $copiedInventory
+    if ($copiedBackup)    { Remove-OldNameFiles '' '_backup.json' }
+    if ($copiedInventory) { Remove-OldNameFiles 'inventory_' '.csv' }
     # Rebuild the combined inventory from every PC's own file (safe when several PCs run at once).
+    # Files from older kit versions have no PcId: cloned PCs overwrote each other there, so they are skipped.
+    $all = @(Get-ChildItem -Path $KitLogDir -Filter 'inventory_*.csv' -ErrorAction SilentlyContinue |
+             ForEach-Object { try { Import-Csv -LiteralPath $_.FullName } catch { } } | Where-Object { $_.Computer -and $_.PSObject.Properties['PcId'] })
     try {
-        $all = @(Get-ChildItem -Path $KitLogDir -Filter 'inventory_*.csv' -ErrorAction Stop | ForEach-Object { Import-Csv $_.FullName })
-        if ($all.Count) { $all | Sort-Object Computer | Export-Csv (Join-Path $KitLogDir 'inventory.csv') -NoTypeInformation -Encoding UTF8 -ErrorAction Stop }
+        if ($all.Count) { $all | Sort-Object Computer, PcId | Select-Object $inventoryColumns | Export-Csv (Join-Path $KitLogDir 'inventory.csv') -NoTypeInformation -Encoding UTF8 -ErrorAction Stop }
     } catch { Write-Log 'Could not update logs\inventory.csv (is it open in Excel?). It is rebuilt on the next run.' WARN }
+    foreach ($m in @(Get-CloneWarnings $all (Get-PcId) $env:COMPUTERNAME (Get-MachineSid))) { Write-Log $m WARN }
     if (-not $copied) { Write-Log "Could not copy results to $KitLogDir. They are on this PC in $StateDir." WARN }
 }
 
