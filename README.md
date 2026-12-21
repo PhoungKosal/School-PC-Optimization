@@ -12,6 +12,7 @@ saves a backup before each change, and you can undo everything with one click.
 | `2-UNDO.bat` | Double-click to put every setting back |
 | `scripts\Optimize.ps1` | The settings are at the top (SETTINGS block) |
 | `scripts\Restore.ps1`, `scripts\Common.ps1` | Undo script and shared code |
+| `pc-names.csv` | Optional list of new PC names by serial number (see *PC names*) |
 | `tests\Test-Kit.ps1` | Self-test. Needs no admin rights and changes nothing |
 | `logs\` | Created automatically on the USB stick (see below) |
 
@@ -22,6 +23,7 @@ saves a backup before each change, and you can undo everything with one click.
 | Time | Time zone **UTC+7 Cambodia** (`SE Asia Standard Time`); "set time zone automatically" off; "set time automatically" on; clock synced | ✔ | ✔ |
 | Windows Update | No restarts during school hours (default 07:00–17:00). Security updates still install | ✔ | ✔ |
 | Windows Update | Big yearly upgrade delayed 180 days | ✘ (Home ignores it, so it is skipped) | ✔ |
+| Windows version | Windows Update moves the PC to **25H2** and keeps it there (`TargetWindowsVersion`). A PC that is already newer is not touched | ✘ (Home ignores it) | ✔ |
 | Delivery Optimization | LAN mode: lab PCs share update downloads with each other | ✔ | ✔ |
 | Power | High Performance plan | ✔ | ✔ |
 | Background | Game Bar off, Edge does not run after it is closed, Widgets off, Store apps don't run in the background, OneDrive off (setting) | ✔* | ✔ |
@@ -31,17 +33,55 @@ saves a backup before each change, and you can undo everything with one click.
 | Websites | Edge + Chrome + Firefox: YouTube, TikTok, Roblox, game sites, proxies/VPNs blocked; **18+ sites blocked**; no private windows; SafeSearch forced (Edge/Chrome); no new extensions. See below | ✔ | ✔ |
 | Disk | Makes sure weekly defrag is on (important for HDDs) | ✔ | ✔ |
 | Temp files | Deletes temp files older than 7 days | ✔ | ✔ |
+| PC name | Renames the PC as listed in `pc-names.csv` (after restart) | ✔ | ✔ |
 
 \* These use Windows policies. Windows 11 Home may ignore some of them. That is harmless: nothing breaks, the setting just has no effect.
 
-**What it does NOT change:** Defender, Firewall, Windows Update services, network, audio, USB, printing,
+**What it does NOT change:** Defender, Firewall (unless you switch on `EnablePrivateFirewall`), Windows Update services, network, audio, USB, printing,
 Windows Search, SysMain, startup apps. Startup apps are only *listed* in the log for you to review.
 
 **What it checks (read-only):** Defender, Firewall, Windows Update services, old "tweak" settings that block
 updates, the firewall rules that let PCs share updates on the LAN, whether this Windows version still gets
 security updates, how long ago the last update was installed, whether Windows management (WMI) is damaged,
-and whether another PC in the inventory has the same name. Problems show as yellow `WARN` lines.
-It reports them but does not change them.
+whether another PC in the inventory has the same name, the WMI repository (`winmgmt /verifyrepository`),
+AnyDesk (starts with Windows? same AnyDesk ID as another PC?), and accounts with administrator rights.
+Problems show as yellow `WARN` lines. It reports them but does not change them.
+
+**Optional clean-up (all OFF by default, switch on in SETTINGS):**
+
+| Setting | What it does | Undo? |
+|---|---|---|
+| `RemoveGameApps` | Removes the TikTok and Roblox **Store** apps for all users and for new accounts | ✘ cannot be undone (reinstall from the Store) |
+| `UninstallFirefox` | Uninstalls Firefox installed for all users (Program Files) | ✘ cannot be undone (reinstall Firefox) |
+| `EnablePrivateFirewall` | Turns the Windows Firewall *Private* profile back on if it is off | ✔ 2-UNDO.bat turns it off again |
+| `RepairWmiRepository` | Runs `winmgmt /salvagerepository` if the WMI check finds damage | ✘ (it is a repair) |
+
+## PC names (pc-names.csv)
+
+PCs copied from one disk image often all have the same name. The kit can give each PC its own name.
+
+1. Run the kit once on all PCs. `logs\inventory.csv` then shows each PC's serial number (column `HardwareId`;
+   on Dell PCs it is the *Service Tag* on the sticker).
+2. Open `pc-names.csv` (next to the `.bat` files) in Notepad or Excel and add one line per PC:
+   ```
+   Serial,NewName
+   7XK2LM3,LAB-01
+   9QP4RT1,LAB-02
+   ```
+3. Run `1-OPTIMIZE.bat` again on each PC and restart. The PC gets its name from the list.
+
+Rules (checked before anything is changed; a mistake stops the run): a name has 1–15 letters, digits or `-`,
+is not only digits, and does not start or end with `-`. Every serial and every name may appear only once.
+
+- **Not in the list yet?** With `AskNameIfMissing = $true` the script asks on screen at the start: type a
+  name (for example `LAB-05`) or press Enter to keep the current one. It waits `AskNameTimeoutSeconds`
+  (default 60) and then carries on without renaming, so an unattended run never hangs. A typed name is added to
+  `pc-names.csv`, so the next run does not ask again.
+- **Teacher PC:** a PC whose name is in `$NoBlockingOn` is only renamed if it is in the list. If you rename it,
+  put the new name in `$NoBlockingOn` too.
+- **Undo:** `2-UNDO.bat` puts back the old name (unless someone renamed the PC again by hand since then).
+- PCs in a domain are not renamed (that needs a domain administrator).
+- To switch renaming off: `RenamePCs = $false`.
 
 ## Website blocking (Edge, Chrome and Firefox)
 
@@ -79,6 +119,9 @@ which should show "blocked by your organization".
    - `SchoolStartHour` / `SchoolEndHour`: lesson times, in Cambodia time
    - `DisableOneDrive`: `$true` = OneDrive cannot run. Use `$false` if your school uses OneDrive
    - `$BlockedSites` and `$NoBlockingOn`: see *Website blocking* above
+   - `RenamePCs` and `pc-names.csv`: see *PC names* above
+   - `TargetWindowsVersion`: the Windows version to move to (default `25H2`), `''` = don't set
+   - Optional clean-up settings: all `$false` by default
    - The script checks these values and stops **before changing anything** if one is wrong.
 2. Copy the whole folder to a USB stick. If you downloaded it as a ZIP: right-click the ZIP >
    Properties > **Unblock** *before* you extract it.
@@ -86,12 +129,49 @@ which should show "blocked by your organization".
 ## Rollout
 
 1. **Test on 2 PCs**: your weakest PC and one good PC. Double-click `1-OPTIMIZE.bat`, click **Yes**, wait,
-   **restart**. Use each PC for a day. Check: login, browser, Office, sound, USB stick, printer, internet,
-   and your class software.
+   **restart**. Use each PC for a day and go through the *Test checklist* below.
 2. **Then 5 PCs.** Look in `logs\` on the USB stick for red `ERROR` lines.
 3. **Then the rest.**
 
 If something breaks: double-click `2-UNDO.bat` on that PC and restart.
+
+### Test checklist (print this page)
+
+PC name / serial: ____________________   Date: ____________   Tested by: ____________________
+
+**After 1-OPTIMIZE.bat and a restart**
+
+| ✓ | Check | Expected |
+|:-:|---|---|
+| ☐ | Log on the USB stick (`logs\..._optimize_....txt`) | Last line green: *Finished: no errors*. Read every yellow `WARN` line |
+| ☐ | PC name (Settings > System > About) | The name from `pc-names.csv` |
+| ☐ | Student account signs in | Desktop appears normally |
+| ☐ | Time and date (bottom right) | Correct, Cambodia time |
+| ☐ | Edge: open `youtube.com` | *Blocked by your organization* |
+| ☐ | Chrome: open `youtube.com` (if installed) | Blocked |
+| ☐ | Firefox: open `youtube.com` (if installed) | Blocked page; `about:policies` lists *WebsiteFilter* |
+| ☐ | Edge: open a normal site (school site, Google) | Opens |
+| ☐ | Google search for something adult | SafeSearch on, no explicit results |
+| ☐ | Edge: Ctrl+Shift+N | No InPrivate window |
+| ☐ | `edge://policy` | Policies listed, no errors |
+| ☐ | Microsoft Office: open Word, type, save | Works |
+| ☐ | Sound: play a video from the PC | Sound works |
+| ☐ | USB stick: plug in, open a file | Works |
+| ☐ | Printer: print a test page | Prints |
+| ☐ | Class software (each program you use) | Starts and works |
+| ☐ | Settings > Windows Update | No errors; "managed by your organization" is normal |
+| ☐ | Use the PC for one school day | Not slower, no new problems |
+
+**Undo test (on ONE PC)**
+
+| ✓ | Check | Expected |
+|:-:|---|---|
+| ☐ | Run `2-UNDO.bat`, restart | Log: *Undo finished* (green) |
+| ☐ | PC name | Old name back (if it was renamed) |
+| ☐ | Edge: `youtube.com` | Opens again |
+| ☐ | Run `1-OPTIMIZE.bat` again, restart | Everything blocked/optimized again |
+
+Problems / notes: ______________________________________________________________
 
 ### The logs folder (on the USB stick)
 
@@ -161,5 +241,11 @@ and the Windows support dates.
 The logs showed these problems, now fixed: wrong disk/free-space values and a failed defrag step on a PC with damaged WMI,
 cloned PCs with the same name overwriting each other's inventory row and spare backup, and Firefox not being blocked.
 
-**Not yet tested on a real lab PC:** Undo, the Firefox policies (check `about:policies`), Windows 11 Home, and
-the changes above on the lab PCs themselves. Run the kit again on one PC first and check its log.
+The self-test also runs the real `Restore.ps1` (Undo) in a sandbox, with fake rename/firewall actions and test
+registry values: a normal Undo after a rename, Undo from the spare copy on the stick (found by serial number), and
+refusing another PC's copy. It checks that all optional clean-up settings are off by default, the `pc-names.csv`
+rules, the inventory with renamed and cloned PCs, and the AnyDesk ID check.
+
+**Not yet tested on a real lab PC:** renaming and Undo as administrator, the 25H2 target, the WMI check, the
+optional clean-up settings, the Firefox policies (check `about:policies`) and Windows 11 Home. Run the kit again
+on one PC first and go through the test checklist.

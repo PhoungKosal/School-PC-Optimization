@@ -1,7 +1,8 @@
 <#
   Undo everything Optimize.ps1 changed on this PC. Start it with 2-UNDO.bat.
   Uses C:\ProgramData\SchoolPCOptimize\backup.json, or the copy on the USB stick
-  (logs\<PC name>_backup.json) if the one on the PC is missing or damaged.
+  (logs\<PC name>_<serial>_backup.json) if the one on the PC is missing or damaged.
+  Also puts back the PC name and the Private firewall profile if Optimize changed them.
 #>
 
 . (Join-Path $PSScriptRoot 'Common.ps1')
@@ -10,10 +11,16 @@ $hwId = Get-HardwareId
 Initialize-Log 'undo' (Get-KitPrefix $hwId)
 Write-Log "=== Undoing optimization on $env:COMPUTERNAME (hardware ID $hwId) ==="
 
-$kitCopy = Join-Path $KitLogDir "$(Get-KitPrefix $hwId)_backup.json"
+# Copies on the stick for THIS hardware, newest first. After a rename the copy still carries the
+# OLD PC name, so search by serial number, not by the current name.
+$kitCopies = @()
+if (Test-Path $KitLogDir) {
+    $kitCopies = @(Get-ChildItem -Path $KitLogDir -Filter "*_$($hwId)_backup.json" -ErrorAction SilentlyContinue |
+                   Sort-Object LastWriteTime -Descending | ForEach-Object { $_.FullName })
+}
 $oldCopy = Join-Path $KitLogDir "$($env:COMPUTERNAME)_backup.json"   # name used by older kit versions
 $loaded  = $null
-foreach ($candidate in @($BackupFile, $kitCopy, $oldCopy)) {
+foreach ($candidate in @($BackupFile) + $kitCopies + @($oldCopy)) {
     if (-not (Test-Path $candidate)) { continue }
     try { Read-Backup $candidate } catch { Write-Log "Backup $candidate is damaged: $($_.Exception.Message)" WARN; continue }
     if ($candidate -ne $BackupFile -and $script:State.HardwareId -ne $hwId) {
@@ -33,7 +40,7 @@ if (-not $loaded) {
     $null = Copy-ToKit $script:LogFile
     exit 1
 }
-if ($script:State.Computer -and $script:State.Computer -ne $env:COMPUTERNAME) {
+if (-not (Test-BackupBelongsHere $script:State $env:COMPUTERNAME $hwId)) {
     Write-Log "This backup belongs to PC '$($script:State.Computer)', not $env:COMPUTERNAME. Nothing changed." ERROR
     $null = Copy-ToKit $script:LogFile
     exit 1
@@ -62,12 +69,27 @@ if ($script:State.TimeZone -and (Get-TimeZone).Id -ne $script:State.TimeZone) {
     catch { Write-Log "  could not put back time zone: $($_.Exception.Message)" ERROR; $script:Failures++ }
 }
 
+# Private firewall profile: only turned off again if it WAS off before Optimize turned it on.
+if ($null -ne $script:State.FirewallPrivateOriginal -and [int]$script:State.FirewallPrivateOriginal -eq 0 -and (Get-PrivateFirewallState) -ne 0) {
+    try { Set-PrivateFirewallState 'off'; Write-Log "  Private firewall profile put back: off" }
+    catch { Write-Log "  could not put back the Private firewall profile: $($_.Exception.Message)" ERROR; $script:Failures++ }
+}
+
+# PC name: put back the name it had before Optimize renamed it.
+switch (Get-RenameBackAction $script:State.OriginalComputerName $script:State.RenamedTo (Get-PendingComputerName)) {
+    'rename' {
+        try { Set-PcName $script:State.OriginalComputerName; Write-Log "  PC name put back: $($script:State.OriginalComputerName) (after restart)" }
+        catch { Write-Log "  could not put back the PC name '$($script:State.OriginalComputerName)': $($_.Exception.Message)" ERROR; $script:Failures++ }
+    }
+    'changed' { Write-Log "  PC name not changed back: it was renamed again after Optimize (now '$(Get-PendingComputerName)', original '$($script:State.OriginalComputerName)')." WARN }
+}
+
 if ($script:Failures -eq 0) {
     # Keep the used backup under a new name; the next Optimize run makes a fresh one.
     $stamp = '{0:yyyyMMdd-HHmmss}' -f (Get-Date)
     if (Test-Path $BackupFile) { Rename-Item $BackupFile "backup-undone-$stamp.json" }
     # Rename only THIS PC's copy on the stick (never the old-style shared name: it may belong to a clone).
-    if (Test-Path $kitCopy) { try { Rename-Item $kitCopy "$(Get-KitPrefix $hwId)_backup-undone-$stamp.json" -ErrorAction Stop } catch { } }
+    foreach ($c in $kitCopies) { try { Rename-Item $c ((Split-Path $c -Leaf) -replace '_backup\.json$', "_backup-undone-$stamp.json") -ErrorAction Stop } catch { } }
     Write-Log '=== Undo finished. RESTART this PC. ===' OK
 } else {
     Write-Log "=== Undo finished with $($script:Failures) error(s). The backup is kept, so you can run Undo again. RESTART this PC. ===" ERROR

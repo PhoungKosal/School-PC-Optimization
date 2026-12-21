@@ -196,10 +196,12 @@ function ConvertTo-FirefoxPattern([string]$Site) {
 
 # ---------------------------------------------------------------- inventory
 $InventoryColumns = 'Computer', 'HardwareId', 'Model', 'Windows', 'Edition', 'Version', 'Build', 'SupportEnds', 'CPU', 'RAM_GB',
-                    'DiskType', 'DiskModel', 'DiskSizeGB', 'FreeGB_C', 'LastUpdate', 'TimeZoneBefore', 'CheckedOn'
+                    'DiskType', 'DiskModel', 'DiskSizeGB', 'FreeGB_C', 'LastUpdate', 'TimeZoneBefore', 'CheckedOn',
+                    'NewName', 'AnyDeskId', 'AdminAccounts'
 
 # Combines every PC's inventory file into one list. Files from older kit versions (no HardwareId
 # column) are only used for PC names that have no newer row, so a re-run PC is not listed twice.
+# A renamed PC leaves files under its old and new name: only its newest row is kept.
 function Merge-Inventory([string[]]$Files) {
     $new = @(); $old = @()
     foreach ($f in $Files) {
@@ -209,8 +211,11 @@ function Merge-Inventory([string[]]$Files) {
             if ($r.PSObject.Properties['HardwareId']) { $new += $r } else { $old += $r }
         }
     }
-    $names = @($new | ForEach-Object { $_.Computer })
-    $rows  = @($new) + @($old | Where-Object { $names -notcontains $_.Computer })
+    $latest = @($new | Group-Object HardwareId | ForEach-Object {
+        if ($_.Name) { $_.Group | Sort-Object CheckedOn -Descending | Select-Object -First 1 } else { $_.Group }
+    })
+    $names = @($latest | ForEach-Object { $_.Computer })
+    $rows  = @($latest) + @($old | Where-Object { $names -notcontains $_.Computer })
     @($rows | Select-Object -Property $InventoryColumns | Sort-Object Computer, HardwareId)
 }
 
@@ -220,6 +225,163 @@ function Find-SameNamePCs($Rows, [string]$Computer, [string]$HardwareId) {
           ForEach-Object { $_.HardwareId } | Select-Object -Unique)
 }
 
+# Other PCs (different hardware) with the same AnyDesk ID: a cloned AnyDesk installation.
+function Find-SameAnyDeskId($Rows, [string]$AnyDeskId, [string]$HardwareId) {
+    if (-not $AnyDeskId) { return @() }
+    @($Rows | Where-Object { $_.AnyDeskId -eq $AnyDeskId -and $_.HardwareId -and $_.HardwareId -ne $HardwareId } |
+          ForEach-Object { "$($_.Computer) ($($_.HardwareId))" } | Select-Object -Unique)
+}
+
+# ---------------------------------------------------------------- PC names
+# pc-names.csv in the kit folder: Serial,NewName - one line per PC.
+
+# A valid Windows PC name: 1-15 letters, digits or '-', not only digits, no '-' at the start or end.
+function Test-PcName([string]$Name) {
+    $Name -match '^[A-Za-z0-9](?:[A-Za-z0-9-]{0,13}[A-Za-z0-9])?$' -and $Name -notmatch '^\d+$'
+}
+
+# Same clean-up as Get-HardwareId, so serials typed by hand still match.
+function ConvertTo-SerialKey([string]$Serial) { ("$Serial" -replace '[^A-Za-z0-9-]', '').ToUpper() }
+
+# Reads and checks the list. Returns Map (serial -> name), Errors (texts) and Exists.
+function Read-PcNameList([string]$Path) {
+    $r = [pscustomobject]@{ Map = @{}; Errors = @(); Exists = (Test-Path -LiteralPath $Path) }
+    if (-not $r.Exists) { return $r }
+    try { $rows = @(Import-Csv -LiteralPath $Path -ErrorAction Stop) } catch { $r.Errors += "cannot read it: $($_.Exception.Message)"; return $r }
+    if ($rows.Count -and -not ($rows[0].PSObject.Properties['Serial'] -and $rows[0].PSObject.Properties['NewName'])) {
+        $r.Errors += 'the first line must be: Serial,NewName'; return $r
+    }
+    $seenNames = @{}
+    $line = 1
+    foreach ($row in $rows) {
+        $line++
+        $serial = ConvertTo-SerialKey $row.Serial
+        $name   = "$($row.NewName)".Trim()
+        if (-not $serial -and -not $name) { continue }                        # empty line
+        if (-not $serial)              { $r.Errors += "line $($line): serial is missing"; continue }
+        if (-not (Test-PcName $name))  { $r.Errors += "line $($line): '$name' is not a valid PC name (1-15 letters, digits or -, not only digits)"; continue }
+        if ($r.Map.ContainsKey($serial)) { $r.Errors += "line $($line): serial $serial is listed twice"; continue }
+        if ($seenNames.ContainsKey($name.ToUpper())) { $r.Errors += "line $($line): name $name is used twice"; continue }
+        $r.Map[$serial] = $name
+        $seenNames[$name.ToUpper()] = $true
+    }
+    $r
+}
+
+# The name Windows will use after the next restart (differs from $env:COMPUTERNAME after a rename).
+function Get-PendingComputerName {
+    "$((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName' -ErrorAction SilentlyContinue).ComputerName)"
+}
+
+# What Undo must do with the PC name:
+#   'none'    nothing was renamed, or the original name is already back
+#   'rename'  put the original name back
+#   'changed' someone renamed the PC again after us: leave it alone
+function Get-RenameBackAction([string]$Original, [string]$RenamedTo, [string]$Pending) {
+    if (-not $Original -or -not $RenamedTo) { return 'none' }
+    if ($Pending -eq $Original) { return 'none' }
+    if ($Pending -ne $RenamedTo) { return 'changed' }
+    'rename'
+}
+
+# Renames this PC (takes effect after restart). Falls back to the registry when the new name is
+# the same as the running name (Rename-Computer refuses that, e.g. Undo before a restart).
+function Set-PcName([string]$Name) {
+    if ($Name -eq $env:COMPUTERNAME) {
+        Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName' -Name 'ComputerName' -Value $Name -ErrorAction Stop
+        Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' -Name 'NV Hostname' -Value $Name -ErrorAction Stop
+    } else {
+        Rename-Computer -NewName $Name -Force -WarningAction SilentlyContinue -ErrorAction Stop
+    }
+    if ((Get-PendingComputerName) -ne $Name) { throw "the PC name is still '$(Get-PendingComputerName)'" }
+}
+
+# Asks for a line of text, but gives up after $Seconds so an unattended run never hangs.
+# Returns $null on timeout or when there is no keyboard (e.g. started by a scheduled task).
+function Read-LineWithTimeout([string]$Prompt, [int]$Seconds) {
+    try { if ([Console]::IsInputRedirected -or $Host.Name -ne 'ConsoleHost') { return $null } } catch { return $null }
+    Write-Host $Prompt -ForegroundColor Cyan -NoNewline
+    $text = ''; $deadline = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $deadline) {
+        if (-not [Console]::KeyAvailable) { Start-Sleep -Milliseconds 100; continue }
+        $k = [Console]::ReadKey($true)
+        $deadline = (Get-Date).AddSeconds($Seconds)          # typing keeps the prompt open
+        if ($k.Key -eq 'Enter') { Write-Host ''; return $text }
+        if ($k.Key -eq 'Backspace') { if ($text.Length) { $text = $text.Substring(0, $text.Length - 1); Write-Host "`b `b" -NoNewline }; continue }
+        if ($k.KeyChar -and -not [char]::IsControl($k.KeyChar)) { $text += $k.KeyChar; Write-Host $k.KeyChar -NoNewline }
+    }
+    Write-Host ''
+    $null
+}
+
+# ---------------------------------------------------------------- Windows version
+# Windows 11 versions look like '23H2'. Returns -1, 0 or 1 (or $null if one is not in that form).
+function Compare-WindowsVersion([string]$A, [string]$B) {
+    if ($A -notmatch '^\d\dH[12]$' -or $B -notmatch '^\d\dH[12]$') { return $null }
+    [math]::Sign([string]::CompareOrdinal($A.ToUpper(), $B.ToUpper()))
+}
+
+# ---------------------------------------------------------------- remote access + accounts
+
+# AnyDesk: installed? starts with Windows? its ID (from C:\ProgramData\AnyDesk\system.conf).
+function Get-AnyDeskInfo([string]$ConfDir = (Join-Path $env:ProgramData 'AnyDesk')) {
+    $i = [pscustomobject]@{ Installed = $false; AutoStart = @(); Id = '' }
+    $exe = @("${env:ProgramFiles(x86)}\AnyDesk\AnyDesk.exe", "$env:ProgramFiles\AnyDesk\AnyDesk.exe") | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+    $svc = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\AnyDesk' -ErrorAction SilentlyContinue
+    if ($exe -or $svc) { $i.Installed = $true }
+    if ($svc -and $svc.Start -eq 2) { $i.AutoStart += 'Windows service (automatic)' }
+    foreach ($run in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run') {
+        $p = Get-ItemProperty $run -ErrorAction SilentlyContinue
+        if ($p) { foreach ($n in $p.PSObject.Properties) { if ("$($n.Value)" -match 'anydesk') { $i.Installed = $true; $i.AutoStart += "startup entry '$($n.Name)'" } } }
+    }
+    $conf = Join-Path $ConfDir 'system.conf'
+    if (Test-Path -LiteralPath $conf) {
+        $m = Select-String -LiteralPath $conf -Pattern '^\s*ad\.anynet\.id\s*=\s*(\d+)' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($m) { $i.Id = $m.Matches[0].Groups[1].Value }
+    }
+    $i
+}
+
+# Local user profiles (people who sign in on this PC) that are in the Administrators group.
+# The built-in Administrator account (RID 500) is not counted. Returns account names.
+function Get-AdminProfiles {
+    $adminSids = @()
+    try {
+        $adminSids = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { "$($_.SID)" })
+    } catch {
+        # Get-LocalGroupMember fails when the group has a deleted account in it: read it through ADSI.
+        $g = (New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544').Translate([Security.Principal.NTAccount]).Value.Split('\')[-1]
+        foreach ($m in @(([ADSI]"WinNT://./$g,group").Invoke('Members'))) {
+            $bytes = [byte[]]$m.GetType().InvokeMember('objectSid', 'GetProperty', $null, $m, $null)
+            $adminSids += (New-Object Security.Principal.SecurityIdentifier $bytes, 0).Value
+        }
+    }
+    @(Get-UserProfiles | Where-Object { $adminSids -contains $_.Id -and $_.Id -notmatch '-500$' } | ForEach-Object {
+        try { (New-Object Security.Principal.SecurityIdentifier $_.Id).Translate([Security.Principal.NTAccount]).Value.Split('\')[-1] }
+        catch { Split-Path $_.Path -Leaf }
+    })
+}
+
+# ---------------------------------------------------------------- WMI repository
+# Result of 'winmgmt /verifyrepository' (read-only check). Exit code 0 = consistent.
+function Test-WmiRepository {
+    $out = (& "$env:SystemRoot\System32\wbem\winmgmt.exe" /verifyrepository 2>&1 | Out-String).Trim()
+    [pscustomobject]@{ Consistent = ($LASTEXITCODE -eq 0); Code = $LASTEXITCODE; Text = $out }
+}
+
+# ---------------------------------------------------------------- firewall
+# Private profile on/off as stored by Windows (1 = on, 0 = off, $null = not set = on).
+function Get-PrivateFirewallState {
+    $v = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\StandardProfile' -ErrorAction SilentlyContinue).EnableFirewall
+    if ($null -eq $v) { return 1 }
+    [int]$v
+}
+
+function Set-PrivateFirewallState([ValidateSet('on', 'off')][string]$State) {
+    $null = & netsh.exe advfirewall set privateprofile state $State 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "netsh failed (code $LASTEXITCODE)" }
+}
+
 # ---------------------------------------------------------------- backup file
 # backup.json keeps the ORIGINAL state of everything we change, so Undo can put it back.
 
@@ -227,6 +389,7 @@ function Find-SameNamePCs($Rows, [string]$Computer, [string]$HardwareId) {
 function New-State {
     @{  Version = 3; Computer = $env:COMPUTERNAME; HardwareId = $null; Created = (Get-Date).ToString('s')
         PowerScheme = $null; CreatedPowerScheme = $null; TimeZone = $null
+        OriginalComputerName = $null; RenamedTo = $null; FirewallPrivateOriginal = $null
         Registry    = New-Object System.Collections.ArrayList
         CreatedKeys = New-Object System.Collections.ArrayList }
 }
@@ -240,8 +403,10 @@ function Read-Backup([string]$Path = $BackupFile) {
         if (-not $j) { throw "Backup file is empty: $Path" }
         foreach ($r in @($j.Registry))    { if ($r) { [void]$s.Registry.Add($r) } }
         foreach ($k in @($j.CreatedKeys)) { if ($k) { [void]$s.CreatedKeys.Add($k) } }
-        foreach ($n in 'Computer', 'HardwareId', 'Created', 'PowerScheme', 'CreatedPowerScheme', 'TimeZone') {
-            if ($j.$n) { $s[$n] = $j.$n }
+        foreach ($n in 'Computer', 'HardwareId', 'Created', 'PowerScheme', 'CreatedPowerScheme', 'TimeZone',
+                       'OriginalComputerName', 'RenamedTo', 'FirewallPrivateOriginal') {
+            # "$null -ne" and not "if ($j.$n)": FirewallPrivateOriginal = 0 is a real value.
+            if ($j.PSObject.Properties[$n] -and $null -ne $j.$n -and "$($j.$n)" -ne '') { $s[$n] = $j.$n }
         }
     }
     $script:State = $s
@@ -256,6 +421,14 @@ function Save-Backup {
     # [NullString]::Value: PowerShell would turn $null into "" here, which .NET rejects.
     if (Test-Path $BackupFile) { [IO.File]::Replace($tmp, $BackupFile, [NullString]::Value) }
     else                       { [IO.File]::Move($tmp, $BackupFile) }
+}
+
+# Can Undo use this backup on this PC? Yes if it was made on this hardware, or if the PC name
+# matches the name at backup time, the name Optimize gave it, or its original name.
+function Test-BackupBelongsHere($State, [string]$Name, [string]$HardwareId) {
+    if ($State.HardwareId -and $State.HardwareId -eq $HardwareId) { return $true }
+    if (-not $State.Computer) { return $true }
+    @(@($State.Computer, $State.RenamedTo, $State.OriginalComputerName) | Where-Object { $_ }) -contains $Name
 }
 
 # ---------------------------------------------------------------- registry

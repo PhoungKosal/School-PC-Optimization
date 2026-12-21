@@ -23,6 +23,26 @@ $Config = @{
     FamilyDns              = 'https://family.cloudflare-dns.com/dns-query'  # blocks 18+ and malware sites. '' = off
     BlockExtensions        = $true   # students cannot add browser extensions (stops VPN/proxy extensions)
     BlockFirefox           = $true   # apply the same block list, family DNS and no-private-windows to Firefox
+
+    # ---- PC names (Undo puts the old name back)
+    RenamePCs              = $true   # rename this PC as listed in pc-names.csv (next to the .bat files): Serial,NewName
+    AskNameIfMissing       = $true   # serial not in the list: ask for a name on screen (Enter = skip) and add it to the list
+    AskNameTimeoutSeconds  = 60      # no answer in this time = skip, so an unattended run never waits forever
+
+    # ---- Windows version
+    TargetWindowsVersion   = '25H2'  # Windows Update moves the PC to this version and keeps it there (Pro only). '' = don't set
+
+    # ---- Checks (read-only, they only write to the log)
+    CheckWmiRepository     = $true   # run 'winmgmt /verifyrepository'
+    RepairWmiRepository    = $false  # $true = run 'winmgmt /salvagerepository' if the check finds damage. Leave $false
+                                     #  unless you have read the log and want the kit to try the repair.
+    WarnAnyDesk            = $true   # warn if AnyDesk starts with Windows and if two PCs have the same AnyDesk ID
+    WarnAdminAccounts      = $true   # warn if an everyday account (like USER) has administrator rights
+
+    # ---- Optional clean-up. All OFF by default. Removing apps CANNOT be undone by 2-UNDO.bat.
+    RemoveGameApps         = $false  # remove the TikTok and Roblox Store apps (all users)
+    UninstallFirefox       = $false  # uninstall Firefox (the version installed for all users in Program Files)
+    EnablePrivateFirewall  = $false  # turn the Windows Firewall 'Private' profile back on if it is off (Undo turns it off again)
 }
 
 # Blocked in Edge and Chrome. "youtube.com" also blocks www.youtube.com, m.youtube.com, ...
@@ -70,7 +90,14 @@ if ($Config.DeferFeatureUpdateDays -lt 0 -or $Config.DeferFeatureUpdateDays -gt 
 if ($Config.TimeZone) { try { $null = [TimeZoneInfo]::FindSystemTimeZoneById($Config.TimeZone) } catch { $bad += "TimeZone '$($Config.TimeZone)' is not a Windows time zone ID" } }
 if ($Config.FamilyDns -and $Config.FamilyDns -notmatch '^https://[^/\s]+/\S*$') { $bad += 'FamilyDns must look like https://server/dns-query (or be empty)' }
 foreach ($site in @($BlockedSites) + @($AllowedSites)) { if ("$site" -match '\s|^https?://') { $bad += "Site '$site': write it without spaces or http://, like 'youtube.com'" } }
-$blockHere = $Config.BlockWebsites -and (@($NoBlockingOn) -notcontains $env:COMPUTERNAME)
+if ($Config.TargetWindowsVersion -and $Config.TargetWindowsVersion -notmatch '^\d\dH[12]$') { $bad += "TargetWindowsVersion must look like '25H2' (or be empty)" }
+if ($Config.AskNameTimeoutSeconds -isnot [int] -or $Config.AskNameTimeoutSeconds -lt 5 -or $Config.AskNameTimeoutSeconds -gt 3600) { $bad += 'AskNameTimeoutSeconds must be 5-3600' }
+$namesFile = Join-Path $KitRoot 'pc-names.csv'
+$nameList  = $null
+if ($Config.RenamePCs) {
+    $nameList = Read-PcNameList $namesFile
+    foreach ($e in $nameList.Errors) { $bad += "pc-names.csv $e" }
+}
 if ($bad) { foreach ($b in $bad) { Write-Log "SETTINGS ERROR: $b" ERROR }; Write-Log 'Nothing was changed. Fix the SETTINGS block in Optimize.ps1.' ERROR; $null = Copy-ToKit $script:LogFile; exit 2 }
 
 # ---- Backup: a damaged backup means we no longer know the original values. Stop.
@@ -88,6 +115,60 @@ if ($script:State.HardwareId -and $script:State.HardwareId -ne $hwId) {
 $script:State.HardwareId = $hwId
 Write-Log "PC hardware ID (serial number): $hwId"
 
+# ---- Which name should this PC have? Decided now (read-only), so the question is asked at the start
+#      and the website-blocking choice already uses the new name. The rename itself is a step below.
+$targetName = $null
+if ($Config.RenamePCs) {
+    $pending = Get-PendingComputerName
+    $serial  = ConvertTo-SerialKey $hwId
+    if ($nameList.Map.ContainsKey($serial)) {
+        $targetName = $nameList.Map[$serial]
+        Write-Log "pc-names.csv: this PC ($serial) should be called $targetName"
+    } elseif (@($NoBlockingOn) -contains $env:COMPUTERNAME) {
+        Write-Log "pc-names.csv: $serial is not in the list; this is a teacher PC ($env:COMPUTERNAME), so its name is not changed."
+    } elseif ($Config.AskNameIfMissing) {
+        $used = @($nameList.Map.Values | ForEach-Object { $_.ToUpper() })
+        try {
+            $inv  = @(Merge-Inventory @(Get-ChildItem -Path $KitLogDir -Filter 'inventory_*.csv' -ErrorAction Stop | ForEach-Object { $_.FullName }))
+            $used += @($inv | Where-Object { $_.HardwareId -and $_.HardwareId -ne $hwId } | ForEach-Object { "$($_.Computer)".ToUpper(); "$($_.NewName)".ToUpper() } | Where-Object { $_ })
+        } catch { }
+        Write-Host ''
+        Write-Host "This PC (serial $serial, now called $env:COMPUTERNAME) is not in pc-names.csv." -ForegroundColor Cyan
+        for ($try = 0; $try -lt 3 -and -not $targetName; $try++) {
+            $answer = Read-LineWithTimeout "Type the new PC name (for example LAB-05), or press Enter to keep '$env:COMPUTERNAME': " $Config.AskNameTimeoutSeconds
+            if ($null -eq $answer) { Write-Log "pc-names.csv: $serial is not in the list and no name was typed - name not changed."; break }
+            $answer = $answer.Trim()
+            if (-not $answer) { Write-Log "pc-names.csv: $serial is not in the list - name kept: $env:COMPUTERNAME"; break }
+            if (-not (Test-PcName $answer)) { Write-Host '  Not a valid name: 1-15 letters, digits or -, not only digits.' -ForegroundColor Yellow; continue }
+            if ($used -contains $answer.ToUpper()) { Write-Host "  $answer is already used by another PC." -ForegroundColor Yellow; continue }
+            $targetName = $answer.ToUpper()
+            Write-Log "Name typed for this PC: $targetName"
+            # Add it to the list so the next run does not ask again.
+            if ($kitOk) {
+                try {
+                    $needHeader = -not (Test-Path -LiteralPath $namesFile) -or -not (Get-Content -LiteralPath $namesFile -ErrorAction Stop | Where-Object { $_.Trim() })
+                    $text = $(if ($needHeader) { "Serial,NewName`r`n" } else { '' }) + "$serial,$targetName`r`n"
+                    # Start on a new line if the file does not end with one.
+                    if (-not $needHeader) { $raw = [IO.File]::ReadAllText($namesFile); if ($raw -and -not $raw.EndsWith("`n")) { $text = "`r`n$text" } }
+                    [IO.File]::AppendAllText($namesFile, $text, (New-Object Text.UTF8Encoding $false))
+                    Write-Log "  added to pc-names.csv: $serial,$targetName"
+                } catch { Write-Log "  could not add it to pc-names.csv: $($_.Exception.Message)" WARN }
+            }
+        }
+    } else {
+        Write-Log "pc-names.csv: $serial is not in the list - name not changed."
+    }
+    if ($targetName -and ($targetName -eq $pending)) {
+        if ($targetName -ne $env:COMPUTERNAME) { Write-Log "  already renamed to $targetName - RESTART to use the new name" }
+        else { Write-Log '  name is already correct' }
+        $targetName = $null    # nothing to do
+    }
+}
+# Website blocking follows the name the PC WILL have.
+$finalName = if ($targetName) { $targetName } else { Get-PendingComputerName }
+if (-not $finalName) { $finalName = $env:COMPUTERNAME }
+$blockHere = $Config.BlockWebsites -and (@($NoBlockingOn) -notcontains $finalName)
+
 $inventoryFile = Join-Path $StateDir "inventory_$($env:COMPUTERNAME).csv"
 $script:LastUpdate = $null
 
@@ -104,6 +185,9 @@ try {
             if ($hf) { $lastUpdate = $hf.InstalledOn.ToString('yyyy-MM-dd'); $script:LastUpdate = $hf.InstalledOn }
         } catch { }
         $supportEnd = Get-WindowsSupportEnd $win.Version $win.EditionID
+        $script:AnyDesk = $null; $script:Admins = @()
+        try { $script:AnyDesk = Get-AnyDeskInfo } catch { }
+        try { $script:Admins = @(Get-AdminProfiles) } catch { Write-Log "  could not read the Administrators group: $($_.Exception.Message)" WARN }
         $row = [pscustomobject][ordered]@{
             Computer       = $env:COMPUTERNAME
             HardwareId     = $hwId
@@ -122,6 +206,9 @@ try {
             LastUpdate     = $lastUpdate
             TimeZoneBefore = (Get-TimeZone).Id
             CheckedOn      = (Get-Date).ToString('yyyy-MM-dd HH:mm')
+            NewName        = if ($targetName) { $targetName } else { '' }
+            AnyDeskId      = if ($script:AnyDesk) { $script:AnyDesk.Id } else { '' }
+            AdminAccounts  = ($script:Admins -join ' ')
         }
         $row | Export-Csv -Path $inventoryFile -NoTypeInformation -Encoding UTF8
         $free = if ($null -ne $disk.FreeGB) { "$($disk.FreeGB) GB" } else { 'unknown' }
@@ -148,7 +235,26 @@ try {
             if (-not (Test-WmiClass $c[0] $c[1])) { $wmiBad += $c[0] }
         }
         if ($wmiBad) {
-            Write-Log "  Windows management (WMI) is damaged on this PC: $($wmiBad -join ', '). The kit uses other methods. To repair: in an admin window run 'winmgmt /verifyrepository' (if it says inconsistent: 'winmgmt /salvagerepository'), then restart." WARN
+            Write-Log "  Windows management (WMI) is missing parts on this PC: $($wmiBad -join ', '). The kit uses other methods." WARN
+        }
+        if ($Config.CheckWmiRepository) {
+            $wr = Test-WmiRepository     # read-only
+            if ($wr.Consistent) {
+                Write-Log '  WMI repository check (winmgmt /verifyrepository): consistent'
+                if ($wmiBad) { Write-Log "  The repository is fine but parts are missing: repair Windows with 'DISM /Online /Cleanup-Image /RestoreHealth' then 'sfc /scannow' (admin window), then restart." WARN }
+            } else {
+                Write-Log "  WMI repository check: NOT consistent (code $($wr.Code)): $($wr.Text)" WARN
+                if ($Config.RepairWmiRepository) {
+                    Write-Log '  RepairWmiRepository is on: running winmgmt /salvagerepository ...'
+                    $out = (& "$env:SystemRoot\System32\wbem\winmgmt.exe" /salvagerepository 2>&1 | Out-String).Trim()
+                    $code = $LASTEXITCODE
+                    $after = Test-WmiRepository
+                    if ($after.Consistent) { Write-Log "  WMI repository repaired ($out). RESTART this PC." WARN }
+                    else { Write-Log "  WMI repair did not help (code $code): $out. Ask a technician; a Windows repair install may be needed." WARN }
+                } else {
+                    Write-Log "  To repair: in an admin window run 'winmgmt /salvagerepository', then restart (or set RepairWmiRepository = `$true)." WARN
+                }
+            }
         }
         try {
             $mp = Get-MpComputerStatus -ErrorAction Stop
@@ -160,7 +266,10 @@ try {
             if ($av) { Write-Log "  Antivirus: $($av -join ', ')" } else { Write-Log '  No antivirus found!' WARN }
         }
         foreach ($fw in @(Get-NetFirewallProfile -ErrorAction SilentlyContinue)) {
-            if ("$($fw.Enabled)" -ne 'True') { Write-Log "  Firewall '$($fw.Name)' profile is OFF" WARN }
+            if ("$($fw.Enabled)" -ne 'True') {
+                if ($fw.Name -eq 'Private' -and $Config.EnablePrivateFirewall) { Write-Log "  Firewall 'Private' profile is OFF - turned on below (EnablePrivateFirewall)" }
+                else { Write-Log "  Firewall '$($fw.Name)' profile is OFF" WARN }
+            }
         }
         foreach ($svc in 'wuauserv', 'UsoSvc', 'BITS', 'DoSvc', 'CryptSvc', 'WaaSMedicSvc', 'WinDefend', 'mpssvc') {
             $sk = "HKLM:\SYSTEM\CurrentControlSet\Services\$svc"
@@ -175,6 +284,28 @@ try {
         foreach ($rule in 'DeliveryOptimization-TCP-In', 'DeliveryOptimization-UDP-In') {
             $r = Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue
             if ($r -and "$($r.Enabled)" -ne 'True') { Write-Log "  Firewall rule $rule is off - PCs cannot share updates on the LAN" WARN }
+        }
+    }
+
+    if ($Config.WarnAnyDesk -or $Config.WarnAdminAccounts) {
+        Invoke-Step 'Check remote access and accounts (read-only, nothing changed)' {
+            if ($Config.WarnAnyDesk) {
+                $ad = $script:AnyDesk
+                if (-not $ad -or -not $ad.Installed) { Write-Log '  AnyDesk: not installed' }
+                else {
+                    $idText = if ($ad.Id) { "ID $($ad.Id)" } else { 'no ID yet' }
+                    Write-Log "  AnyDesk is installed ($idText)."
+                    if ($ad.AutoStart) {
+                        Write-Log "  AnyDesk starts with Windows ($($ad.AutoStart -join ', ')). Anyone who knows its ID and password can control this PC. Remove it if you do not use it, and set a strong password if you do." WARN
+                    }
+                    Write-Log '  PCs copied from one disk image often have the SAME AnyDesk ID (checked against the other PCs at the end of this run).'
+                }
+            }
+            if ($Config.WarnAdminAccounts) {
+                if ($script:Admins.Count) {
+                    Write-Log "  Account(s) with administrator rights: $($script:Admins -join ', '). If students use one of these, they can undo the blocking. Make a separate admin account for teachers FIRST, then make the student account a standard account (Settings > Accounts > Other users > Change account type)." WARN
+                } else { Write-Log '  No everyday account has administrator rights' }
+            }
         }
     }
 
@@ -229,6 +360,22 @@ try {
             Set-Policy $wu 'DeferFeatureUpdates' 1
             Set-Policy $wu 'DeferFeatureUpdatesPeriodInDays' $Config.DeferFeatureUpdateDays
             Write-Log "  big yearly upgrade delayed $($Config.DeferFeatureUpdateDays) days (security updates are NOT delayed)"
+            if ($Config.TargetWindowsVersion) {
+                $cmp = Compare-WindowsVersion $win.Version $Config.TargetWindowsVersion
+                if ($cmp -gt 0) {
+                    # Never pin a PC that is already NEWER: it would stay on that version forever.
+                    Write-Log "  this PC already has $($win.Version), newer than TargetWindowsVersion $($Config.TargetWindowsVersion) - target not set" WARN
+                } else {
+                    # Windows Update offers exactly this version and stays on it until the setting is changed.
+                    Set-Policy $wu 'TargetReleaseVersion' 1
+                    Set-Policy $wu 'ProductVersion' 'Windows 11' 'String'
+                    Set-Policy $wu 'TargetReleaseVersionInfo' $Config.TargetWindowsVersion 'String'
+                    if ($cmp -lt 0) { Write-Log "  Windows Update will upgrade this PC from $($win.Version) to $($Config.TargetWindowsVersion) (may take a few days; leave the PC on after school)" }
+                    else { Write-Log "  Windows version kept at $($Config.TargetWindowsVersion)" }
+                }
+            }
+        } elseif ($Config.TargetWindowsVersion) {
+            Write-Log "  Windows 11 Home ignores TargetWindowsVersion: upgrade with Settings > Windows Update" WARN
         }
         # Normal "Active hours" setting: works on every edition, including Home.
         $ux = 'SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'
@@ -285,7 +432,7 @@ try {
         }
     }
 
-    if ($Config.BlockWebsites -and -not $blockHere) { Write-Log "--- Website blocking skipped: $env:COMPUTERNAME is listed in NoBlockingOn" }
+    if ($Config.BlockWebsites -and -not $blockHere) { Write-Log "--- Website blocking skipped: $finalName is listed in NoBlockingOn" }
     if ($blockHere) {
         Invoke-Step 'Website blocking in Edge + Chrome' {
             $sites = @($BlockedSites | ForEach-Object { "$_".Trim().ToLower() } | Where-Object { $_ } | Select-Object -Unique)
@@ -360,6 +507,58 @@ try {
         }
     }
 
+    # ------------------------------------------------------------------ optional clean-up (all OFF by default)
+    if ($Config.RemoveGameApps) {
+        Invoke-Step 'Remove TikTok and Roblox Store apps (cannot be undone)' {
+            $rx = 'TikTok|Roblox'
+            $pk = @(Get-AppxPackage -AllUsers -ErrorAction Stop | Where-Object { $_.Name -match $rx })
+            foreach ($p in $pk) {
+                Remove-AppxPackage -Package $p.PackageFullName -AllUsers -ErrorAction Stop
+                Write-Log "  removed: $($p.Name)"
+            }
+            # Also from the Windows image, so new accounts do not get them.
+            foreach ($p in @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match $rx })) {
+                $null = Remove-AppxProvisionedPackage -Online -PackageName $p.PackageName -ErrorAction Stop
+                Write-Log "  removed for new accounts: $($p.DisplayName)"
+            }
+            if (-not $pk) { Write-Log '  none installed' }
+            Write-Log '  The Roblox desktop player (not from the Store) is not removed: uninstall it in Settings > Apps.'
+        }
+    }
+
+    if ($Config.UninstallFirefox) {
+        Invoke-Step 'Uninstall Firefox (cannot be undone)' {
+            $helpers = @("$env:ProgramFiles\Mozilla Firefox\uninstall\helper.exe", "${env:ProgramFiles(x86)}\Mozilla Firefox\uninstall\helper.exe") |
+                       Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+            if (-not $helpers) { Write-Log '  Firefox (for all users) is not installed' }
+            foreach ($h in $helpers) {
+                Get-Process firefox -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+                $p = Start-Process -FilePath $h -ArgumentList '-ms' -PassThru -WindowStyle Hidden
+                if (-not $p.WaitForExit(300000)) { throw 'the Firefox uninstaller did not finish within 5 minutes' }
+                $exe = Join-Path (Split-Path (Split-Path $h -Parent) -Parent) 'firefox.exe'
+                for ($i = 0; $i -lt 20 -and (Test-Path -LiteralPath $exe); $i++) { Start-Sleep -Milliseconds 500 }
+                if (Test-Path -LiteralPath $exe) { throw "Firefox is still installed in $(Split-Path $exe -Parent)" }
+                Write-Log "  uninstalled: $(Split-Path $exe -Parent)"
+            }
+            Write-Log '  Firefox installed in a user folder (AppData) is not removed: the log lists it under "other browsers".'
+        }
+    }
+
+    if ($Config.EnablePrivateFirewall) {
+        Invoke-Step "Turn the 'Private' firewall profile on" {
+            $now = Get-PrivateFirewallState
+            if ($null -eq $script:State.FirewallPrivateOriginal) { $script:State.FirewallPrivateOriginal = $now; Save-Backup }
+            if ($now -eq 1) { Write-Log '  already on' }
+            else {
+                Set-PrivateFirewallState 'on'
+                if ((Get-PrivateFirewallState) -ne 1) { throw 'the Private profile is still off' }
+                Write-Log '  was off - turned on (2-UNDO.bat turns it off again)'
+            }
+            $gpo = (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\WindowsFirewall\PrivateProfile' -ErrorAction SilentlyContinue).EnableFirewall
+            if ($gpo -eq 0) { Write-Log '  a policy turns the Private profile OFF again (HKLM\SOFTWARE\Policies\Microsoft\WindowsFirewall). Remove that policy.' WARN }
+        }
+    }
+
     Invoke-Step 'Services: only 2 safe changes' {
         if ($Config.DisableTelemetry) {
             Set-ServiceStart 'DiagTrack' 'Disabled'
@@ -416,6 +615,19 @@ try {
         Write-Log '  Nothing changed here. To turn one off: Task Manager > Startup apps.'
     }
 
+    # ------------------------------------------------------------------ PC name
+    if ($targetName) {
+        Invoke-Step "Rename this PC to $targetName (after restart)" {
+            if ((Get-CimInstance Win32_ComputerSystem).PartOfDomain) { throw 'this PC is in a domain: rename it with a domain administrator account' }
+            # Keep the very first name for Undo (not an in-between name from an earlier run).
+            if (-not $script:State.OriginalComputerName) { $script:State.OriginalComputerName = $env:COMPUTERNAME }
+            $script:State.RenamedTo = $targetName
+            Save-Backup                                                  # save BEFORE changing anything
+            Set-PcName $targetName
+            Write-Log "  $env:COMPUTERNAME -> $targetName. RESTART to use the new name. (2-UNDO.bat puts back '$($script:State.OriginalComputerName)'.)"
+        }
+    }
+
     # ------------------------------------------------------------------ verify
     Invoke-Step 'Verify the result' {
         if ($Config.TimeZone) {
@@ -461,8 +673,18 @@ if ($kitOk) {
         $files = @(Get-ChildItem -Path $KitLogDir -Filter 'inventory_*.csv' -ErrorAction Stop | ForEach-Object { $_.FullName })
         $all   = @(Merge-Inventory $files)
         $twins = @(Find-SameNamePCs $all $env:COMPUTERNAME $hwId)
-        if ($twins) {
-            Write-Log "Other PC(s) with the SAME name '$env:COMPUTERNAME' found in the inventory (hardware ID $($twins -join ', ')). Same names cause network problems: give each PC its own name (Settings > System > About > Rename this PC)." WARN
+        if ($twins -and $finalName -eq $env:COMPUTERNAME) {     # no rename coming for this PC
+            Write-Log "Other PC(s) with the SAME name '$env:COMPUTERNAME' found in the inventory (hardware ID $($twins -join ', ')). Same names cause network problems: add this PC to pc-names.csv (serial $hwId) and run again." WARN
+        }
+        if ($targetName) {
+            $clash = @($all | Where-Object { $_.HardwareId -and $_.HardwareId -ne $hwId -and ($_.Computer -eq $targetName -or $_.NewName -eq $targetName) })
+            if ($clash) { Write-Log "The new name $targetName is also used by: $(($clash | ForEach-Object { "$($_.Computer) ($($_.HardwareId))" }) -join ', '). Check pc-names.csv." WARN }
+        }
+        if ($Config.WarnAnyDesk -and $script:AnyDesk -and $script:AnyDesk.Id) {
+            $sameId = @(Find-SameAnyDeskId $all $script:AnyDesk.Id $hwId)
+            if ($sameId) {
+                Write-Log "AnyDesk ID $($script:AnyDesk.Id) is ALSO used by: $($sameId -join ', '). Connections may reach the wrong PC. Fix on each copy: stop AnyDesk (also its service in services.msc), delete C:\ProgramData\AnyDesk\service.conf, start AnyDesk again - it gets a new ID." WARN
+            }
         }
         if ($all.Count) { $all | Export-Csv (Join-Path $KitLogDir 'inventory.csv') -NoTypeInformation -Encoding UTF8 -ErrorAction Stop }
     } catch { Write-Log 'Could not update logs\inventory.csv (is it open in Excel?). It is rebuilt on the next run.' WARN }
