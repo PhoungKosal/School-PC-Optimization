@@ -132,6 +132,48 @@ try {
     Check 'block list has YouTube, TikTok, Roblox' (($sites -contains 'youtube.com') -and ($sites -contains 'tiktok.com') -and ($sites -contains 'roblox.com'))
     Check 'block list has no duplicates or http://' ((@($sites | Select-Object -Unique).Count -eq $sites.Count) -and -not ($sites | Where-Object { $_ -match '\s|^https?://' }))
 
+    # ------------------------------------------------------------ 2d. Firefox policies
+    Check 'firefox pattern: domain'        ((ConvertTo-FirefoxPattern 'YouTube.com') -eq '*://*.youtube.com/*')
+    Check 'firefox pattern: path'          ((ConvertTo-FirefoxPattern 'mozilla.org/firefox') -eq '*://*.mozilla.org/firefox*')
+    Check 'firefox pattern: empty'         ($null -eq (ConvertTo-FirefoxPattern ' '))
+    $ffAll = @($sites | ForEach-Object { ConvertTo-FirefoxPattern $_ })
+    Check 'firefox patterns for the real list' ($ffAll.Count -eq $sites.Count -and -not ($ffAll | Where-Object { $_ -notmatch '^\*://\*\.[a-z0-9.-]+/\S*\*$' }))
+    $extJson = $opt.Find({ param($n) $n -is [Management.Automation.Language.StringConstantExpressionAst] -and $n.Value -like '*installation_mode*' }, $true).Value
+    $ext = $extJson | ConvertFrom-Json
+    Check 'firefox ExtensionSettings is valid JSON' ($ext.'*'.installation_mode -eq 'allowed' -and @($ext.'*'.allowed_types) -contains 'locale')
+    Check 'firefox ExtensionSettings never deletes installed add-ons' ($extJson -notmatch '"blocked"')
+
+    # ------------------------------------------------------------ 2e. PC identity + backup format
+    $id1 = Get-HardwareId; $id2 = Get-HardwareId
+    Check "hardware ID '$id1' is safe for file names and stable" ($id1 -match '^[A-Za-z0-9-]{1,40}$' -and $id1 -eq $id2)
+    Check 'kit prefix = name + hardware ID' ((Get-KitPrefix 'ABC') -eq "$($env:COMPUTERNAME)_ABC")
+    Set-Content -Path $BackupFile -Value '{"Version":2,"Computer":"X","Registry":[{"Id":"a","Scope":"HKLM","Key":"k","Name":"n","Existed":false}]}'
+    Read-Backup
+    Check 'old backup without hardware ID reads as none' ($null -eq $script:State.HardwareId -and $script:State.Registry.Count -eq 1)
+    $script:State.HardwareId = 'SER-123'; Save-Backup; $script:State = $null; Read-Backup
+    Check 'hardware ID saved in backup' ($script:State.HardwareId -eq 'SER-123')
+    Remove-Item $BackupFile -Force
+
+    # ------------------------------------------------------------ 2f. inventory with cloned PCs (same name)
+    $inv = Join-Path $work 'inv'; New-Item -ItemType Directory -Path $inv | Out-Null
+    [pscustomobject]@{ Computer = 'LAB-1'; Model = 'old' } | Export-Csv "$inv\inventory_LAB-1.csv" -NoTypeInformation           # old kit
+    [pscustomobject]@{ Computer = 'LAB-9'; Model = 'old9' } | Export-Csv "$inv\inventory_LAB-9.csv" -NoTypeInformation          # old kit, not re-run
+    [pscustomobject]@{ Computer = 'LAB-1'; HardwareId = 'AAA'; Model = 'a' } | Export-Csv "$inv\inventory_LAB-1_AAA.csv" -NoTypeInformation
+    [pscustomobject]@{ Computer = 'LAB-1'; HardwareId = 'BBB'; Model = 'b' } | Export-Csv "$inv\inventory_LAB-1_BBB.csv" -NoTypeInformation
+    Set-Content "$inv\inventory_broken.csv" -Value ''
+    $rows = @(Merge-Inventory @(Get-ChildItem "$inv\*.csv" | ForEach-Object { $_.FullName }))
+    Check 'inventory keeps both cloned PCs' (@($rows | Where-Object { $_.Computer -eq 'LAB-1' }).Count -eq 2)
+    Check 'inventory drops replaced old row, keeps old-only PC' (-not ($rows | Where-Object { $_.Model -eq 'old' }) -and ($rows | Where-Object { $_.Model -eq 'old9' }))
+    Check 'inventory has fixed columns' ((@($rows[0].PSObject.Properties.Name) -join ',') -eq ($InventoryColumns -join ','))
+    Check 'same-name PC detected'          ((@(Find-SameNamePCs $rows 'LAB-1' 'AAA') -join ',') -eq 'BBB')
+    Check 'no false same-name warning'     (@(Find-SameNamePCs $rows 'LAB-9' 'ZZZ').Count -eq 0)
+
+    # ------------------------------------------------------------ 2g. Windows support dates
+    Check '23H2 Pro support ended 2025-11-11'   ((Get-WindowsSupportEnd '23H2' 'Professional') -eq [datetime]'2025-11-11')
+    Check '23H2 Education ends 2026-11-10'      ((Get-WindowsSupportEnd '23H2' 'Education') -eq [datetime]'2026-11-10')
+    Check '24H2 Home ends 2026-10-13'           ((Get-WindowsSupportEnd '24H2' 'Core') -eq [datetime]'2026-10-13')
+    Check 'LTSC and unknown versions: no date'  ($null -eq (Get-WindowsSupportEnd '24H2' 'EnterpriseS') -and $null -eq (Get-WindowsSupportEnd '99H9' 'Professional'))
+
     # ------------------------------------------------------------ 3. damaged backup must stop the run
     Set-Content -Path $BackupFile -Value '{ this is not json'
     $threw = $false; try { Read-Backup } catch { $threw = $true }
@@ -170,6 +212,15 @@ try {
     $w = Get-WindowsInfo
     Check "Windows info ($($w.EditionID), build $($w.Build), Home=$($w.IsHome))" ($w.EditionID -and $w.Build -gt 0)
     Check 'Cambodia time zone ID exists' ($null -ne [TimeZoneInfo]::FindSystemTimeZoneById('SE Asia Standard Time'))
+    # Fallbacks for PCs with damaged WMI ("Invalid namespace" in the field logs)
+    $dk = Get-SystemDiskInfo -NoStorageWmi
+    Check "disk info without Storage WMI ($($dk.Model), $($dk.SizeGB) GB, free $($dk.FreeGB) GB)" ($dk.Model -ne 'Unknown' -and $dk.SizeGB -gt 0 -and $dk.FreeGB -gt 0 -and $dk.Source -eq 'cimv2')
+    $dk2 = Get-SystemDiskInfo
+    Check "disk info normal ($($dk2.Type) $($dk2.Model))" ($dk2.Model -ne 'Unknown' -and $dk2.FreeGB -gt 0)
+    $dt = Get-DefragTask
+    Check "defrag task readable without WMI (enabled=$($dt.Enabled))" ($dt.Enabled -is [bool])
+    Check 'WMI probe: missing namespace detected' (-not (Test-WmiClass 'root/Microsoft/Windows/NoSuchThing' 'X'))
+    Check 'WMI probe: classic WMI works' (Test-WmiClass 'root/cimv2' 'Win32_OperatingSystem')
     Check 'Cambodia time zone is UTC+7, no daylight saving' (([TimeZoneInfo]::FindSystemTimeZoneById('SE Asia Standard Time').BaseUtcOffset.TotalHours -eq 7) -and -not [TimeZoneInfo]::FindSystemTimeZoneById('SE Asia Standard Time').SupportsDaylightSavingTime)
 }
 catch {

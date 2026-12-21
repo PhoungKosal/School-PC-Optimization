@@ -2,6 +2,8 @@
 setlocal
 title School PC Optimization - UNDO
 set "PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+rem Started from a 32-bit program? Then use the 64-bit PowerShell (32-bit cannot see all settings).
+if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "PS=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
 
 rem "fltmc" only works as administrator (more reliable than "net session").
 fltmc >nul 2>&1

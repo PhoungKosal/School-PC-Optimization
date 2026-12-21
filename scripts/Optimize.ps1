@@ -22,6 +22,7 @@ $Config = @{
     BlockWebsites          = $true   # block $BlockedSites, no InPrivate/Incognito, SafeSearch forced
     FamilyDns              = 'https://family.cloudflare-dns.com/dns-query'  # blocks 18+ and malware sites. '' = off
     BlockExtensions        = $true   # students cannot add browser extensions (stops VPN/proxy extensions)
+    BlockFirefox           = $true   # apply the same block list, family DNS and no-private-windows to Firefox
 }
 
 # Blocked in Edge and Chrome. "youtube.com" also blocks www.youtube.com, m.youtube.com, ...
@@ -45,12 +46,17 @@ $NoBlockingOn = @('TEACHER-PC')     # PC names where websites are NOT blocked (t
 
 . (Join-Path $PSScriptRoot 'Common.ps1')
 Assert-Admin
-Initialize-Log 'optimize'
+$hwId = Get-HardwareId
+$kitPrefix = Get-KitPrefix $hwId
+Initialize-Log 'optimize' $kitPrefix
 
 $win = Get-WindowsInfo
 Write-Log "=== Optimizing $env:COMPUTERNAME - $($win.Name) $($win.Version) (build $($win.Build), $($win.EditionID)) ==="
 if ($win.Build -lt 22000) { Write-Log 'This is not Windows 11. Most steps still work, but the kit is tested for Windows 11.' WARN }
 if ($win.IsHome)          { Write-Log 'Windows 11 HOME: the feature-update delay is skipped (Home ignores it). Everything else is applied.' WARN }
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+    Write-Log 'Running in 32-bit PowerShell: some checks may fail. Start the kit with 1-OPTIMIZE.bat.' WARN
+}
 
 $kitOk = Test-KitWritable
 if (-not $kitOk) { Write-Log "Cannot write to $KitLogDir (USB read-only or full?). Logs stay on this PC in $StateDir\logs." WARN }
@@ -70,13 +76,20 @@ if ($bad) { foreach ($b in $bad) { Write-Log "SETTINGS ERROR: $b" ERROR }; Write
 # ---- Backup: a damaged backup means we no longer know the original values. Stop.
 try { Read-Backup } catch {
     Write-Log "The backup file is damaged: $BackupFile ($($_.Exception.Message))" ERROR
-    Write-Log "Nothing was changed. A copy may be on the USB stick: logs\$($env:COMPUTERNAME)_backup.json - copy it to $BackupFile, or delete the damaged file to start fresh." ERROR
+    Write-Log "Nothing was changed. A copy may be on the USB stick: logs\$($kitPrefix)_backup.json - copy it to $BackupFile, or delete the damaged file to start fresh." ERROR
     $null = Copy-ToKit $script:LogFile
     exit 3
 }
 if ($script:State.Registry.Count -gt 0) { Write-Log "Earlier run found (backup from $($script:State.Created)). Original values are kept." }
+if ($script:State.HardwareId -and $script:State.HardwareId -ne $hwId) {
+    # The Windows disk was cloned from another PC after that PC was optimized.
+    Write-Log "The backup was made on other hardware ($($script:State.HardwareId)); this disk was probably cloned. Its original values are kept." WARN
+}
+$script:State.HardwareId = $hwId
+Write-Log "PC hardware ID (serial number): $hwId"
 
 $inventoryFile = Join-Path $StateDir "inventory_$($env:COMPUTERNAME).csv"
+$script:LastUpdate = $null
 
 try {
     # ------------------------------------------------------------------ read-only checks
@@ -84,48 +97,59 @@ try {
         $cs   = Get-CimInstance Win32_ComputerSystem
         $cpu  = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
         $ram  = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1)
-        $drv  = $env:SystemDrive.Substring(0, 1)
-        $vol  = Get-Volume -DriveLetter $drv
-        $disk = $null
-        try {
-            $num  = (Get-Partition -DriveLetter $drv -ErrorAction Stop | Select-Object -First 1).DiskNumber
-            $disk = Get-PhysicalDisk | Where-Object { $_.DeviceId -eq "$num" } | Select-Object -First 1
-        } catch { }
-        $type = 'Unknown'
-        if ($disk) {
-            $type = "$($disk.MediaType)"
-            # Old disks often report "Unspecified": a spinning disk has a spindle speed.
-            if ($type -eq 'Unspecified' -and $disk.SpindleSpeed -gt 0 -and $disk.SpindleSpeed -lt [uint32]::MaxValue) { $type = 'HDD' }
-        }
+        $disk = Get-SystemDiskInfo
         $lastUpdate = ''
         try {
             $hf = Get-HotFix -ErrorAction Stop | Where-Object { $_.InstalledOn } | Sort-Object InstalledOn -Descending | Select-Object -First 1
-            if ($hf) { $lastUpdate = $hf.InstalledOn.ToString('yyyy-MM-dd') }
+            if ($hf) { $lastUpdate = $hf.InstalledOn.ToString('yyyy-MM-dd'); $script:LastUpdate = $hf.InstalledOn }
         } catch { }
+        $supportEnd = Get-WindowsSupportEnd $win.Version $win.EditionID
         $row = [pscustomobject][ordered]@{
             Computer       = $env:COMPUTERNAME
+            HardwareId     = $hwId
             Model          = ("$($cs.Manufacturer) $($cs.Model)").Trim()
             Windows        = $win.Name
             Edition        = $win.EditionID
             Version        = $win.Version
             Build          = $win.Build
+            SupportEnds    = if ($supportEnd) { $supportEnd.ToString('yyyy-MM-dd') } else { '' }
             CPU            = "$cpu".Trim()
             RAM_GB         = $ram
-            DiskType       = $type
-            DiskModel      = if ($disk) { $disk.FriendlyName } else { 'Unknown' }
-            DiskSizeGB     = if ($disk) { [math]::Round($disk.Size / 1GB) } else { '' }
-            FreeGB_C       = [math]::Round($vol.SizeRemaining / 1GB, 1)
+            DiskType       = $disk.Type
+            DiskModel      = $disk.Model
+            DiskSizeGB     = if ($null -ne $disk.SizeGB) { $disk.SizeGB } else { '' }
+            FreeGB_C       = if ($null -ne $disk.FreeGB) { $disk.FreeGB } else { '' }
             LastUpdate     = $lastUpdate
             TimeZoneBefore = (Get-TimeZone).Id
             CheckedOn      = (Get-Date).ToString('yyyy-MM-dd HH:mm')
         }
         $row | Export-Csv -Path $inventoryFile -NoTypeInformation -Encoding UTF8
-        Write-Log "  $($row.Model) | RAM $ram GB | disk $type $($row.DiskModel) | C: free $($row.FreeGB_C) GB | last update $lastUpdate"
-        if ($ram -lt 4)           { Write-Log '  Less than 4 GB RAM: upgrade RAM on this PC first.' WARN }
-        if ($row.FreeGB_C -lt 20) { Write-Log '  Less than 20 GB free on C: - Windows updates may fail.' WARN }
+        $free = if ($null -ne $disk.FreeGB) { "$($disk.FreeGB) GB" } else { 'unknown' }
+        Write-Log "  $($row.Model) | RAM $ram GB | disk $($disk.Type) $($disk.Model) | C: free $free | last update $lastUpdate"
+        if ($ram -lt 4) { Write-Log '  Less than 4 GB RAM: upgrade RAM on this PC first.' WARN }
+        if ($null -ne $disk.FreeGB -and $disk.FreeGB -lt 20) { Write-Log '  Less than 20 GB free on C: - Windows updates may fail.' WARN }
+        if ($null -eq $disk.FreeGB) { Write-Log '  could not read free space on C:' WARN }
+        if ($disk.Type -eq 'HDD') { Write-Log '  TIP: this PC has a hard disk (HDD). Changing it to an SSD is the biggest speed-up.' }
     }
 
     Invoke-Step 'Check security and update health (read-only, nothing changed)' {
+        $supportEnd = Get-WindowsSupportEnd $win.Version $win.EditionID
+        if ($supportEnd -and (Get-Date) -gt $supportEnd) {
+            Write-Log "  Windows 11 $($win.Version) $($win.EditionID) gets NO security updates since $($supportEnd.ToString('yyyy-MM-dd')). Upgrade it: Settings > Windows Update (or the Windows 11 Installation Assistant)." WARN
+        } elseif ($supportEnd -and (Get-Date).AddDays(90) -gt $supportEnd) {
+            Write-Log "  Windows 11 $($win.Version) security updates end on $($supportEnd.ToString('yyyy-MM-dd')). Plan the upgrade." WARN
+        }
+        if ($script:LastUpdate) {
+            $days = [int]((Get-Date) - $script:LastUpdate).TotalDays
+            if ($days -gt 60) { Write-Log "  Last Windows update was installed $days days ago ($($script:LastUpdate.ToString('yyyy-MM-dd'))). Check Settings > Windows Update." WARN }
+        }
+        $wmiBad = @()
+        foreach ($c in @(@('root/Microsoft/Windows/Storage', 'MSFT_Volume'), @('root/Microsoft/Windows/TaskScheduler', 'MSFT_ScheduledTask'))) {
+            if (-not (Test-WmiClass $c[0] $c[1])) { $wmiBad += $c[0] }
+        }
+        if ($wmiBad) {
+            Write-Log "  Windows management (WMI) is damaged on this PC: $($wmiBad -join ', '). The kit uses other methods. To repair: in an admin window run 'winmgmt /verifyrepository' (if it says inconsistent: 'winmgmt /salvagerepository'), then restart." WARN
+        }
         try {
             $mp = Get-MpComputerStatus -ErrorAction Stop
             if ($mp.AMRunningMode -and $mp.AMRunningMode -ne 'Normal') { Write-Log "  Defender is in '$($mp.AMRunningMode)' - another antivirus is protecting this PC" }
@@ -176,10 +200,17 @@ try {
             Start-Service W32Time -ErrorAction SilentlyContinue
             if ($reload) { $null = w32tm /config /update 2>&1 }
             $synced = $false
+            $before = Get-Date; $sw = [Diagnostics.Stopwatch]::StartNew()
             for ($i = 0; $i -lt 2 -and -not $synced; $i++) {
                 $null = w32tm /resync /rediscover 2>&1
                 $synced = ($LASTEXITCODE -eq 0)
                 if (-not $synced) { Start-Sleep -Seconds 3 }
+            }
+            # How far the clock jumped (times in this log jump by the same amount).
+            $drift = ((Get-Date) - $before - $sw.Elapsed).TotalSeconds
+            if ($synced -and [math]::Abs($drift) -ge 60) {
+                $dir = if ($drift -lt 0) { 'fast' } else { 'slow' }
+                Write-Log ('  PC clock was {0:N0} minute(s) {1} - corrected. If this keeps happening, replace the CMOS battery.' -f ([math]::Abs($drift) / 60), $dir)
             }
             if ($synced) { Write-Log "  clock synced: $(Get-Date -Format 'yyyy-MM-dd HH:mm')" }
             else { Write-Log "  could not sync the clock (no internet?). PC time is $(Get-Date -Format 'yyyy-MM-dd HH:mm') - check it." WARN }
@@ -277,9 +308,30 @@ try {
             Set-Policy 'SOFTWARE\Policies\Microsoft\Edge' 'ForceBingSafeSearch' 2   # 2 = strict
             Set-Policy 'SOFTWARE\Policies\Microsoft\Edge' 'AllowSurfGame' 0         # built-in Edge game
             Set-Policy 'SOFTWARE\Policies\Google\Chrome'  'AllowDinosaurEasterEgg' 0 # built-in Chrome game
+
+            # Firefox (found on the lab PCs): same block list through Firefox's own policies.
+            # Written even if Firefox is not installed yet, so a later install is covered too.
+            if ($Config.BlockFirefox) {
+                $ff = 'SOFTWARE\Policies\Mozilla\Firefox'
+                Set-PolicyList "$ff\WebsiteFilter\Block"      @($sites | ForEach-Object { ConvertTo-FirefoxPattern $_ })
+                Set-PolicyList "$ff\WebsiteFilter\Exceptions" @($AllowedSites | ForEach-Object { ConvertTo-FirefoxPattern $_ })
+                Set-Policy $ff 'DisablePrivateBrowsing' 1              # older Firefox
+                Set-Policy $ff 'PrivateBrowsingModeAvailability' 1     # newer Firefox: 1 = no private windows
+                if ($Config.FamilyDns) {
+                    Set-Policy "$ff\DNSOverHTTPS" 'Enabled' 1
+                    Set-Policy "$ff\DNSOverHTTPS" 'ProviderURL' $Config.FamilyDns 'String'
+                    Set-Policy "$ff\DNSOverHTTPS" 'Locked' 1
+                }
+                if ($Config.BlockExtensions) {
+                    # New add-ons cannot be installed; themes, dictionaries and language packs still can.
+                    # NOT "installation_mode":"blocked": that would also delete installed language packs.
+                    Set-Policy $ff 'ExtensionSettings' ([string[]]'{"*":{"installation_mode":"allowed","allowed_types":["theme","dictionary","locale"]}}') 'MultiString'
+                }
+            }
             $adult = if ($Config.FamilyDns) { '18+ sites blocked by family DNS' } else { '18+ filter OFF' }
-            Write-Log "  $($sites.Count) sites blocked; $adult; InPrivate/Incognito off; SafeSearch forced"
-            Write-Log '  Takes effect when the browser is reopened. Check on the PC: edge://policy and chrome://policy'
+            $which = if ($Config.BlockFirefox) { 'Edge, Chrome, Firefox' } else { 'Edge, Chrome' }
+            Write-Log "  $($sites.Count) sites blocked in $which; $adult; private windows off; SafeSearch forced (Edge/Chrome)"
+            Write-Log '  Takes effect when the browser is reopened. Check on the PC: edge://policy, chrome://policy, about:policies (Firefox)'
         }
 
         Invoke-Step 'Look for other browsers and game apps (read-only)' {
@@ -297,7 +349,13 @@ try {
                 $found += @(Get-AppxPackage -AllUsers -ErrorAction Stop | Where-Object { $_.Name -match 'Roblox|TikTok' } |
                             ForEach-Object { "Store app $($_.Name)" } | Select-Object -Unique)
             } catch { }
-            foreach ($f in $found) { Write-Log "  found: $f - NOT controlled by the Edge/Chrome blocking. Uninstall it." WARN }
+            foreach ($f in $found) {
+                if ($Config.BlockFirefox -and $f -like '*firefox.exe') {
+                    Write-Log "  found: $f - website blocking is applied to it by Firefox policy (SafeSearch is not forced there). Uninstall it if it is not needed."
+                } else {
+                    Write-Log "  found: $f - NOT controlled by the website blocking. Uninstall it." WARN
+                }
+            }
             if (-not $found) { Write-Log '  none found' }
         }
     }
@@ -334,9 +392,13 @@ try {
     }
 
     Invoke-Step 'Keep weekly disk optimization (defrag) on' {
-        $t = Get-ScheduledTask -TaskPath '\Microsoft\Windows\Defrag\' -TaskName 'ScheduledDefrag' -ErrorAction Stop
-        if ($t.State -eq 'Disabled') { $null = Enable-ScheduledTask -InputObject $t; Write-Log '  was off - turned on' }
-        else { Write-Log '  already on' }
+        # Task Scheduler COM API, not Get-ScheduledTask: that needs WMI, which is damaged on some PCs.
+        $t = Get-DefragTask
+        if (-not $t.Enabled) {
+            $t.Enabled = $true
+            if (-not (Get-DefragTask).Enabled) { throw 'could not turn the task on' }
+            Write-Log '  was off - turned on'
+        } else { Write-Log '  already on' }
     }
 
     Invoke-Step "Delete temp files older than $($Config.CleanTempOlderThanDays) days" {
@@ -364,7 +426,12 @@ try {
             $do = Get-DOConfig -ErrorAction Stop
             Write-Log "  Delivery Optimization mode: $($do.DownloadMode) (set by $($do.DownloadModeProvider))"
             if ("$($do.DownloadMode)" -ne 'Lan') { Write-Log '  Delivery Optimization is not in LAN mode yet - check again after restart' WARN }
-        } catch { Write-Log '  could not read Delivery Optimization status (normal on some builds)' }
+        } catch {
+            # Status unreadable (damaged WMI or older build): at least check that the policy is set.
+            $dm = (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization' -ErrorAction SilentlyContinue).DODownloadMode
+            if ($dm -eq 1) { Write-Log '  Delivery Optimization policy: LAN (status could not be read; this is normal on some PCs)' }
+            else { Write-Log "  Delivery Optimization policy is '$dm', expected 1 (LAN)" WARN }
+        }
         $ah = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings' -ErrorAction SilentlyContinue
         Write-Log "  active hours: $($ah.ActiveHoursStart):00-$($ah.ActiveHoursEnd):00"
         $mp = Get-MpComputerStatus -ErrorAction SilentlyContinue
@@ -385,13 +452,19 @@ finally {
 
 # ---- Copy results to the USB stick / shared folder
 if ($kitOk) {
-    $copiedBackup    = Copy-ToKit $BackupFile "$($env:COMPUTERNAME)_backup.json"
-    $copiedInventory = Copy-ToKit $inventoryFile
+    # File names include the hardware ID: cloned PCs with the same name must not overwrite each other.
+    $copiedBackup    = Copy-ToKit $BackupFile "$($kitPrefix)_backup.json"
+    $copiedInventory = Copy-ToKit $inventoryFile "inventory_$kitPrefix.csv"
     $copied = $copiedBackup -and $copiedInventory
     # Rebuild the combined inventory from every PC's own file (safe when several PCs run at once).
     try {
-        $all = @(Get-ChildItem -Path $KitLogDir -Filter 'inventory_*.csv' -ErrorAction Stop | ForEach-Object { Import-Csv $_.FullName })
-        if ($all.Count) { $all | Sort-Object Computer | Export-Csv (Join-Path $KitLogDir 'inventory.csv') -NoTypeInformation -Encoding UTF8 -ErrorAction Stop }
+        $files = @(Get-ChildItem -Path $KitLogDir -Filter 'inventory_*.csv' -ErrorAction Stop | ForEach-Object { $_.FullName })
+        $all   = @(Merge-Inventory $files)
+        $twins = @(Find-SameNamePCs $all $env:COMPUTERNAME $hwId)
+        if ($twins) {
+            Write-Log "Other PC(s) with the SAME name '$env:COMPUTERNAME' found in the inventory (hardware ID $($twins -join ', ')). Same names cause network problems: give each PC its own name (Settings > System > About > Rename this PC)." WARN
+        }
+        if ($all.Count) { $all | Export-Csv (Join-Path $KitLogDir 'inventory.csv') -NoTypeInformation -Encoding UTF8 -ErrorAction Stop }
     } catch { Write-Log 'Could not update logs\inventory.csv (is it open in Excel?). It is rebuilt on the next run.' WARN }
     if (-not $copied) { Write-Log "Could not copy results to $KitLogDir. They are on this PC in $StateDir." WARN }
 }

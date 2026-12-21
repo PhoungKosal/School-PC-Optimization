@@ -28,7 +28,7 @@ saves a backup before each change, and you can undo everything with one click.
 | Cleanup | Storage Sense cleans temp files and Recycle Bin items older than 30 days, every week. **Never touches Downloads** | ✔* | ✔ |
 | Services | Only 2: telemetry (DiagTrack) disabled, Maps (MapsBroker) set to Manual | ✔ | ✔ |
 | Look | Best-performance visual effects for all users + new accounts. Windows no longer installs "suggested" apps for new accounts | ✔ | ✔ |
-| Websites | Edge + Chrome: YouTube, TikTok, Roblox, game sites, proxies/VPNs blocked; **18+ sites blocked**; no InPrivate/Incognito; SafeSearch forced; no extensions. See below | ✔ | ✔ |
+| Websites | Edge + Chrome + Firefox: YouTube, TikTok, Roblox, game sites, proxies/VPNs blocked; **18+ sites blocked**; no private windows; SafeSearch forced (Edge/Chrome); no new extensions. See below | ✔ | ✔ |
 | Disk | Makes sure weekly defrag is on (important for HDDs) | ✔ | ✔ |
 | Temp files | Deletes temp files older than 7 days | ✔ | ✔ |
 
@@ -38,10 +38,12 @@ saves a backup before each change, and you can undo everything with one click.
 Windows Search, SysMain, startup apps. Startup apps are only *listed* in the log for you to review.
 
 **What it checks (read-only):** Defender, Firewall, Windows Update services, old "tweak" settings that block
-updates, and the firewall rules that let PCs share updates on the LAN. Problems show as yellow `WARN` lines.
+updates, the firewall rules that let PCs share updates on the LAN, whether this Windows version still gets
+security updates, how long ago the last update was installed, whether Windows management (WMI) is damaged,
+and whether another PC in the inventory has the same name. Problems show as yellow `WARN` lines.
 It reports them but does not change them.
 
-## Website blocking (Edge and Chrome)
+## Website blocking (Edge, Chrome and Firefox)
 
 | What | How |
 |---|---|
@@ -58,11 +60,13 @@ then run `1-OPTIMIZE.bat` again on each PC. A shorter list removes the old extra
 **Teacher PC:** put its name in `$NoBlockingOn` (default `'TEACHER-PC'`), so YouTube still works there for lessons.
 To see a PC's name: Settings > System > About.
 
-**Check after the first run:** open `edge://policy` and `chrome://policy`. The settings should be listed. Then try youtube.com,
+**Check after the first run:** open `edge://policy`, `chrome://policy` and, in Firefox, `about:policies`. The settings should be listed. Then try youtube.com,
 which should show "blocked by your organization".
 
 **Limits (important):**
-- Only **Edge and Chrome** are controlled. The log shows a yellow warning if it finds Firefox, Brave, Opera, Vivaldi or
+- **Edge, Chrome and Firefox** are controlled (`BlockFirefox` setting). In Firefox, SafeSearch is not forced and
+  add-ons that are already installed stay (new ones are blocked; language packs and dictionaries still work).
+  Uninstall Firefox if you don't need it. The log shows a yellow warning if it finds Brave, Opera, Vivaldi or
   Roblox on a PC. **Uninstall them.** With standard student accounts, students can't install most programs again.
 - The **Roblox/TikTok apps** (not the websites) are not blocked by the browser settings. The log warns if they are installed.
   To block apps and **phones on the school Wi-Fi**, use a filter on the router as well (AdGuard Home, Pi-hole or NextDNS).
@@ -94,8 +98,16 @@ If something breaks: double-click `2-UNDO.bat` on that PC and restart.
 | File | Content |
 |---|---|
 | `inventory.csv` | One row per PC: model, RAM, HDD/SSD, free space, Windows version, last update date, old time zone. Open it in Excel and upgrade the worst PCs first |
-| `PCNAME_optimize_....txt` | Full log of each run |
-| `PCNAME_backup.json` | Spare copy of the backup. Undo uses it if the backup on the PC is lost |
+| `PCNAME_SERIAL_optimize_....txt` | Full log of each run. `SERIAL` is the PC's serial number (Dell service tag) |
+| `PCNAME_SERIAL_backup.json` | Spare copy of the backup. Undo uses it if the backup on the PC is lost, but only on the PC with that serial number |
+| `inventory_PCNAME_SERIAL.csv` | Each PC's own inventory row (combined into `inventory.csv`) |
+
+**Cloned PCs with the same name.** If the PCs were copied from one disk image, they may all have the same name
+(for example `DESKTOP-1FVDPN7`). The kit tells them apart by serial number, so no file is overwritten, and the log
+warns when it sees the same name on different hardware. Give each PC its own name (Settings > System > About >
+*Rename this PC*, for example `LAB-01`, `LAB-02`), because same names also cause network and sharing problems.
+Old spare backups named `PCNAME_backup.json` (from older kit versions) are not used by Undo, because they
+cannot be matched to one PC.
 
 Everything is also saved on each PC in `C:\ProgramData\SchoolPCOptimize\`. If you pull the USB stick out
 too early, nothing is lost. Only the copy to the stick is missing.
@@ -141,6 +153,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-Kit.ps1
 It also tests browser block lists (writing, shortening on re-run, undo) and checks the real `$BlockedSites` list.
 All browser policy names were checked against the installed Edge 159 and Chrome 159 program files.
 
-**Not yet tested on a real lab PC:** the full optimize/undo run as administrator (services, power plan,
-time zone, other user profiles, browser blocking actually showing in `edge://policy` / `chrome://policy`),
-Windows 11 Home, and the UAC prompt of the `.bat` files. The 2-PC test above covers these.
+It also tests the fallbacks for PCs with damaged WMI (disk/free space and the defrag task without the
+`Storage`/`TaskScheduler` WMI namespaces), hardware IDs, the inventory merge with cloned PCs, Firefox block patterns
+and the Windows support dates.
+
+**Field test (Dec 2026, Dell OptiPlex 3000 lab PCs, Windows 11 Pro 23H2):** the optimize run worked on all PCs.
+The logs showed these problems, now fixed: wrong disk/free-space values and a failed defrag step on a PC with damaged WMI,
+cloned PCs with the same name overwriting each other's inventory row and spare backup, and Firefox not being blocked.
+
+**Not yet tested on a real lab PC:** Undo, the Firefox policies (check `about:policies`), Windows 11 Home, and
+the changes above on the lab PCs themselves. Run the kit again on one PC first and check its log.

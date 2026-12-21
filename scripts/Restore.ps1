@@ -6,15 +6,27 @@
 
 . (Join-Path $PSScriptRoot 'Common.ps1')
 Assert-Admin
-Initialize-Log 'undo'
-Write-Log "=== Undoing optimization on $env:COMPUTERNAME ==="
+$hwId = Get-HardwareId
+Initialize-Log 'undo' (Get-KitPrefix $hwId)
+Write-Log "=== Undoing optimization on $env:COMPUTERNAME (hardware ID $hwId) ==="
 
-$kitCopy = Join-Path $KitLogDir "$($env:COMPUTERNAME)_backup.json"
+$kitCopy = Join-Path $KitLogDir "$(Get-KitPrefix $hwId)_backup.json"
+$oldCopy = Join-Path $KitLogDir "$($env:COMPUTERNAME)_backup.json"   # name used by older kit versions
 $loaded  = $null
-foreach ($candidate in @($BackupFile, $kitCopy)) {
+foreach ($candidate in @($BackupFile, $kitCopy, $oldCopy)) {
     if (-not (Test-Path $candidate)) { continue }
-    try { Read-Backup $candidate; $loaded = $candidate; break }
-    catch { Write-Log "Backup $candidate is damaged: $($_.Exception.Message)" WARN }
+    try { Read-Backup $candidate } catch { Write-Log "Backup $candidate is damaged: $($_.Exception.Message)" WARN; continue }
+    if ($candidate -ne $BackupFile -and $script:State.HardwareId -ne $hwId) {
+        # Copies on the USB stick are only trusted if they were made on THIS hardware: cloned PCs
+        # share the same name, and another PC's original values must never be put on this one.
+        if ($script:State.HardwareId) { Write-Log "Skipped $candidate - it was made on other hardware ($($script:State.HardwareId), this PC is $hwId)." WARN }
+        else { Write-Log "Skipped $candidate - made by an older kit version that cannot tell PCs with the same name apart. If you are SURE it is from this PC, copy it to $BackupFile and run Undo again." WARN }
+        continue
+    }
+    if ($candidate -eq $BackupFile -and $script:State.HardwareId -and $script:State.HardwareId -ne $hwId) {
+        Write-Log "The backup on this PC was made on other hardware ($($script:State.HardwareId)): the disk was probably cloned after optimizing. Using it." WARN
+    }
+    $loaded = $candidate; break
 }
 if (-not $loaded) {
     Write-Log 'No usable backup found - this PC was never optimized (or the backup was deleted). Nothing changed.' WARN
@@ -54,7 +66,8 @@ if ($script:Failures -eq 0) {
     # Keep the used backup under a new name; the next Optimize run makes a fresh one.
     $stamp = '{0:yyyyMMdd-HHmmss}' -f (Get-Date)
     if (Test-Path $BackupFile) { Rename-Item $BackupFile "backup-undone-$stamp.json" }
-    if (Test-Path $kitCopy) { try { Rename-Item $kitCopy "$($env:COMPUTERNAME)_backup-undone-$stamp.json" -ErrorAction Stop } catch { } }
+    # Rename only THIS PC's copy on the stick (never the old-style shared name: it may belong to a clone).
+    if (Test-Path $kitCopy) { try { Rename-Item $kitCopy "$(Get-KitPrefix $hwId)_backup-undone-$stamp.json" -ErrorAction Stop } catch { } }
     Write-Log '=== Undo finished. RESTART this PC. ===' OK
 } else {
     Write-Log "=== Undo finished with $($script:Failures) error(s). The backup is kept, so you can run Undo again. RESTART this PC. ===" ERROR

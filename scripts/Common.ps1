@@ -36,10 +36,10 @@ function Get-WindowsInfo {
 # The log is written on the PC first (safe if the USB stick is pulled out),
 # then copied to the kit's logs folder at the end.
 
-function Initialize-Log([string]$Kind) {
+function Initialize-Log([string]$Kind, [string]$Prefix = $env:COMPUTERNAME) {
     $dir = Join-Path $StateDir 'logs'
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
-    $script:LogFile = Join-Path $dir ('{0}_{1}_{2:yyyyMMdd-HHmmss}.txt' -f $env:COMPUTERNAME, $Kind, (Get-Date))
+    $script:LogFile = Join-Path $dir ('{0}_{1}_{2:yyyyMMdd-HHmmss}.txt' -f $Prefix, $Kind, (Get-Date))
 }
 
 function Write-Log([string]$Msg, [string]$Level = 'INFO') {
@@ -86,11 +86,146 @@ function Copy-ToKit([string]$Path, [string]$Name) {
     } catch { $false }
 }
 
+# ---------------------------------------------------------------- PC identity
+# Lab PCs are often cloned from one image and then all have the SAME name (seen in the field:
+# several PCs all called DESKTOP-xxxx). The PC name alone is not enough to tell their files
+# apart on the USB stick, so we add an ID of the hardware: the BIOS serial number (on Dell
+# PCs this is the service tag), else the motherboard UUID, else the Windows MachineGuid.
+
+function Get-HardwareId {
+    $junk = '^(|0+|none|default string|to be filled by o\.e\.m\.|system serial number|not specified|not applicable|n/a|chassis serial number)$'
+    $id = ''
+    try { $id = "$((Get-CimInstance Win32_BIOS -ErrorAction Stop).SerialNumber)".Trim() } catch { }
+    if ($id -match $junk) {
+        $id = ''
+        try {
+            $u = "$((Get-CimInstance Win32_ComputerSystemProduct -ErrorAction Stop).UUID)".Trim()
+            if ($u -and $u -notmatch '^[0F-]+$') { $id = $u }
+        } catch { }
+    }
+    if (-not $id) { $id = "$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography' -ErrorAction SilentlyContinue).MachineGuid)" }
+    $id = $id -replace '[^A-Za-z0-9-]', ''
+    if ($id.Length -gt 40) { $id = $id.Substring(0, 40) }
+    if (-not $id) { $id = 'unknown' }
+    $id
+}
+
+# File name prefix on the USB stick: PCNAME_HARDWAREID
+function Get-KitPrefix([string]$HardwareId) { '{0}_{1}' -f $env:COMPUTERNAME, $HardwareId }
+
+# ---------------------------------------------------------------- WMI fallbacks
+# On some PCs parts of WMI are damaged: Get-Volume / Get-PhysicalDisk / Get-ScheduledTask then
+# fail with "Invalid namespace" (seen in the field). The functions below fall back to methods
+# that do not use those WMI namespaces.
+
+# Returns $true if the WMI namespace + class can be read.
+function Test-WmiClass([string]$Namespace, [string]$Class) {
+    try { $null = Get-CimClass -Namespace $Namespace -ClassName $Class -ErrorAction Stop; $true } catch { $false }
+}
+
+# Disk of the Windows drive: Type (SSD/HDD/Unknown), Model, SizeGB, FreeGB ($null = unknown).
+function Get-SystemDiskInfo([switch]$NoStorageWmi) {
+    $drv  = $env:SystemDrive.Substring(0, 1)
+    $info = [pscustomobject]@{ Type = 'Unknown'; Model = 'Unknown'; SizeGB = $null; FreeGB = $null; Source = '' }
+    if (-not $NoStorageWmi) {
+        try {
+            $num  = (Get-Partition -DriveLetter $drv -ErrorAction Stop | Select-Object -First 1).DiskNumber
+            $disk = Get-PhysicalDisk -ErrorAction Stop | Where-Object { $_.DeviceId -eq "$num" } | Select-Object -First 1
+            if ($disk) {
+                $type = "$($disk.MediaType)"
+                # Old disks often report "Unspecified": a spinning disk has a spindle speed.
+                if ($type -eq 'Unspecified' -and $disk.SpindleSpeed -gt 0 -and $disk.SpindleSpeed -lt [uint32]::MaxValue) { $type = 'HDD' }
+                if ($type -and $type -ne 'Unspecified') { $info.Type = $type }
+                if ($disk.FriendlyName) { $info.Model = "$($disk.FriendlyName)".Trim() }
+                if ($disk.Size) { $info.SizeGB = [math]::Round($disk.Size / 1GB) }
+                $info.Source = 'storage'
+            }
+        } catch { }
+    }
+    if ($info.Model -eq 'Unknown') {
+        # Classic WMI (root\cimv2) path: C: -> partition -> physical disk.
+        try {
+            $part = Get-CimInstance -Query "ASSOCIATORS OF {Win32_LogicalDisk.DeviceID='$($drv):'} WHERE AssocClass=Win32_LogicalDiskToPartition" -ErrorAction Stop | Select-Object -First 1
+            if ($part) {
+                $d = Get-CimInstance -Query "ASSOCIATORS OF {Win32_DiskPartition.DeviceID='$($part.DeviceID)'} WHERE AssocClass=Win32_DiskDriveToDiskPartition" -ErrorAction Stop | Select-Object -First 1
+                if ($d) {
+                    $info.Model  = "$($d.Model)".Trim()
+                    $info.SizeGB = [math]::Round($d.Size / 1GB)
+                    if ($info.Model -match 'SSD|NVMe|Solid State') { $info.Type = 'SSD' }
+                    $info.Source = 'cimv2'
+                }
+            }
+        } catch { }
+    }
+    # Free space straight from the file system: no WMI at all.
+    try { $info.FreeGB = [math]::Round(([IO.DriveInfo]"$($drv)").TotalFreeSpace / 1GB, 1) } catch { }
+    $info
+}
+
+# The weekly "Optimize drives" task, through the Task Scheduler COM API (no WMI).
+function Get-DefragTask {
+    $svc = New-Object -ComObject Schedule.Service
+    $svc.Connect()
+    $svc.GetFolder('\Microsoft\Windows\Defrag').GetTask('ScheduledDefrag')
+}
+
+# ---------------------------------------------------------------- Windows support
+# Last day of security updates for each Windows 11 version (Microsoft lifecycle).
+# Home/Pro get 24 months, Enterprise/Education 36 months. LTSC/IoT editions: not listed.
+function Get-WindowsSupportEnd([string]$Version, [string]$EditionID) {
+    $long = @{ '21H2' = '2024-10-08'; '22H2' = '2025-10-14'; '23H2' = '2026-11-10'; '24H2' = '2027-10-12'; '25H2' = '2028-10-10' }
+    $std  = @{ '21H2' = '2023-10-10'; '22H2' = '2024-10-08'; '23H2' = '2025-11-11'; '24H2' = '2026-10-13'; '25H2' = '2027-10-12' }
+    if ($EditionID -match 'LTSC|EnterpriseS|IoT|Server') { return $null }
+    $table = if ($EditionID -match '^(Enterprise|Education)') { $long } else { $std }
+    if (-not $Version -or -not $table.ContainsKey($Version)) { return $null }
+    [datetime]::ParseExact($table[$Version], 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+}
+
+# ---------------------------------------------------------------- Firefox
+# Firefox does not read the Edge/Chrome block list. Its own WebsiteFilter policy uses match
+# patterns: 'youtube.com' -> '*://*.youtube.com/*' (also matches youtube.com itself),
+# 'mozilla.org/firefox' -> '*://*.mozilla.org/firefox*'.
+function ConvertTo-FirefoxPattern([string]$Site) {
+    $s = "$Site".Trim().ToLower()
+    if (-not $s) { return $null }
+    $i = $s.IndexOf('/')
+    if ($i -lt 0) { return "*://*.$s/*" }
+    $host_ = $s.Substring(0, $i); $path = $s.Substring($i).TrimEnd('*')
+    "*://*.$host_$path*"
+}
+
+# ---------------------------------------------------------------- inventory
+$InventoryColumns = 'Computer', 'HardwareId', 'Model', 'Windows', 'Edition', 'Version', 'Build', 'SupportEnds', 'CPU', 'RAM_GB',
+                    'DiskType', 'DiskModel', 'DiskSizeGB', 'FreeGB_C', 'LastUpdate', 'TimeZoneBefore', 'CheckedOn'
+
+# Combines every PC's inventory file into one list. Files from older kit versions (no HardwareId
+# column) are only used for PC names that have no newer row, so a re-run PC is not listed twice.
+function Merge-Inventory([string[]]$Files) {
+    $new = @(); $old = @()
+    foreach ($f in $Files) {
+        $fileRows = @()
+        try { $fileRows = @(Import-Csv -Path $f -ErrorAction Stop) } catch { continue }   # being written by another PC
+        foreach ($r in $fileRows) {
+            if ($r.PSObject.Properties['HardwareId']) { $new += $r } else { $old += $r }
+        }
+    }
+    $names = @($new | ForEach-Object { $_.Computer })
+    $rows  = @($new) + @($old | Where-Object { $names -notcontains $_.Computer })
+    @($rows | Select-Object -Property $InventoryColumns | Sort-Object Computer, HardwareId)
+}
+
+# Other PCs (different hardware) in the inventory that use the same PC name as this one.
+function Find-SameNamePCs($Rows, [string]$Computer, [string]$HardwareId) {
+    @($Rows | Where-Object { $_.Computer -eq $Computer -and $_.HardwareId -and $_.HardwareId -ne $HardwareId } |
+          ForEach-Object { $_.HardwareId } | Select-Object -Unique)
+}
+
 # ---------------------------------------------------------------- backup file
 # backup.json keeps the ORIGINAL state of everything we change, so Undo can put it back.
 
+# HardwareId is $null here on purpose: Read-Backup must show whether an OLD backup had one.
 function New-State {
-    @{  Version = 2; Computer = $env:COMPUTERNAME; Created = (Get-Date).ToString('s')
+    @{  Version = 3; Computer = $env:COMPUTERNAME; HardwareId = $null; Created = (Get-Date).ToString('s')
         PowerScheme = $null; CreatedPowerScheme = $null; TimeZone = $null
         Registry    = New-Object System.Collections.ArrayList
         CreatedKeys = New-Object System.Collections.ArrayList }
@@ -105,7 +240,7 @@ function Read-Backup([string]$Path = $BackupFile) {
         if (-not $j) { throw "Backup file is empty: $Path" }
         foreach ($r in @($j.Registry))    { if ($r) { [void]$s.Registry.Add($r) } }
         foreach ($k in @($j.CreatedKeys)) { if ($k) { [void]$s.CreatedKeys.Add($k) } }
-        foreach ($n in 'Computer', 'Created', 'PowerScheme', 'CreatedPowerScheme', 'TimeZone') {
+        foreach ($n in 'Computer', 'HardwareId', 'Created', 'PowerScheme', 'CreatedPowerScheme', 'TimeZone') {
             if ($j.$n) { $s[$n] = $j.$n }
         }
     }
